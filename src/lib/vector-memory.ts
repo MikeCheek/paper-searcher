@@ -54,9 +54,13 @@ function getDb (): Database.Database {
   try {
     // lazy require to avoid worker APIs in browser builds
     const { fork } = require('node:child_process')
-    const workerPath = require('node:path').join(process.cwd(), 'scripts', 'vector-worker.js')
+    const workerPath = require('node:path').join(
+      process.cwd(),
+      'scripts',
+      'vector-worker.js'
+    )
     const child = fork(workerPath, [], { silent: true })
-    _db = (child as unknown) as Database.Database
+    _db = child as unknown as Database.Database
     // keep the worker process attached for IPC; callers will use IPC API below
     return _db
   } catch (err) {
@@ -260,7 +264,11 @@ function selectAllRecords (db: Database.Database): MemoryRecord[] {
       // Create a temporary in-process DB for reads
       const fallback = new Database(VECTOR_DB_PATH)
       ensureSchema(fallback)
-      return (fallback.prepare('SELECT * FROM records ORDER BY createdAt DESC').all() as MemoryRow[]).map(toMemoryRecord)
+      return (
+        fallback
+          .prepare('SELECT * FROM records ORDER BY createdAt DESC')
+          .all() as MemoryRow[]
+      ).map(toMemoryRecord)
     }
   } catch (err) {
     // ignore and fallback to sync
@@ -321,7 +329,9 @@ export async function toggleFavoritePaper (
     const record = buildRecord(
       'favorite',
       paper.title,
-      `${paper.title} (${paper.year}) by ${paper.authors.slice(0, 4).join(', ')}`,
+      `${paper.title} (${paper.year}) by ${paper.authors
+        .slice(0, 4)
+        .join(', ')}`,
       ['favorite', paper.source, ...paper.tags.slice(0, 4)],
       {
         paperId: paper.id,

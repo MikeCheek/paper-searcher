@@ -207,14 +207,14 @@ export default function CvAdvisorDashboard() {
             current
               ? { ...current, concisePlan: livePlan }
               : {
-                  topArchitectures: [],
-                  dataTypes: [],
-                  annotationTypes: [],
-                  trainingRecommendations: [],
-                  evaluationMetrics: [],
-                  deploymentOptions: [],
-                  concisePlan: livePlan
-                }
+                topArchitectures: [],
+                dataTypes: [],
+                annotationTypes: [],
+                trainingRecommendations: [],
+                evaluationMetrics: [],
+                deploymentOptions: [],
+                concisePlan: livePlan
+              }
           )
           return
         }

@@ -10,15 +10,19 @@ type TokenEntry = {
 const providerKeys: Record<string, string> = {}
 const tokenMap: Record<string, TokenEntry> = {}
 
-export function storeProviderKey(provider: string, key: string) {
+export function storeProviderKey (provider: string, key: string) {
   providerKeys[provider] = key
 }
 
-export function getProviderKey(provider: string): string | undefined {
+export function getProviderKey (provider: string): string | undefined {
   return providerKeys[provider]
 }
 
-export function createEphemeralToken(provider: string, key: string, ttlMs = 1000 * 60 * 5) {
+export function createEphemeralToken (
+  provider: string,
+  key: string,
+  ttlMs = 1000 * 60 * 5
+) {
   const token = randomUUID()
   const entry: TokenEntry = {
     token,
@@ -30,7 +34,7 @@ export function createEphemeralToken(provider: string, key: string, ttlMs = 1000
   return token
 }
 
-export function resolveToken(token: string): string | null {
+export function resolveToken (token: string): string | null {
   const entry = tokenMap[token]
   if (!entry) return null
   if (Date.now() > entry.expiresAt) {
@@ -40,7 +44,10 @@ export function resolveToken(token: string): string | null {
   return entry.key
 }
 
-export function createTokenForStoredProvider(provider: string, ttlMs = 1000 * 60 * 5) {
+export function createTokenForStoredProvider (
+  provider: string,
+  ttlMs = 1000 * 60 * 5
+) {
   const key = getProviderKey(provider)
   if (!key) return null
   return createEphemeralToken(provider, key, ttlMs)

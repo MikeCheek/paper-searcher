@@ -1,8 +1,12 @@
 import { NextRequest } from 'next/server'
 import { randomUUID } from 'node:crypto'
-import { storeProviderKey, createTokenForStoredProvider, createEphemeralToken } from '@/lib/key-store'
+import {
+  storeProviderKey,
+  createTokenForStoredProvider,
+  createEphemeralToken
+} from '@/lib/key-store'
 
-export async function POST(req: NextRequest) {
+export async function POST (req: NextRequest) {
   const url = new URL(req.url)
   const body = await req.json().catch(() => ({}))
   const action = body.action || 'token'
@@ -14,7 +18,8 @@ export async function POST(req: NextRequest) {
     }
 
     const { provider, apiKey } = body
-    if (!provider || !apiKey) return new Response('bad request', { status: 400 })
+    if (!provider || !apiKey)
+      return new Response('bad request', { status: 400 })
     storeProviderKey(provider, apiKey)
     return new Response(JSON.stringify({ ok: true }))
   }
@@ -26,7 +31,11 @@ export async function POST(req: NextRequest) {
 
   // origin check if configured
   const origin = req.headers.get('origin') || req.headers.get('referer') || ''
-  if (process.env.OPENROUTER_SITE_URL && origin && !origin.startsWith(process.env.OPENROUTER_SITE_URL)) {
+  if (
+    process.env.OPENROUTER_SITE_URL &&
+    origin &&
+    !origin.startsWith(process.env.OPENROUTER_SITE_URL)
+  ) {
     return new Response('forbidden', { status: 403 })
   }
 

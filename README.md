@@ -46,7 +46,6 @@ npm run dev
 
 3. Open the app at [http://localhost:3000](http://localhost:3000) and run a search from the dashboard.
 
-
 ## How the system works
 
 The diagram below describes the main runtime components and request flow.
