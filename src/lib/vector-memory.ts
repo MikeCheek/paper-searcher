@@ -388,6 +388,58 @@ export async function toggleFavoritePaper (
   })
 }
 
+export async function updateFavoritePaperMetadata (input: {
+  paperId: string
+  project?: string
+  customTags?: string[]
+}): Promise<MemoryRecord | null> {
+  return runDbAsync(() => {
+    const db = getDb()
+
+    const existing = db
+      .prepare('SELECT * FROM records WHERE kind = ? AND paperId = ? LIMIT 1')
+      .get('favorite', input.paperId) as MemoryRow | undefined
+
+    if (!existing) {
+      return null
+    }
+
+    const current = toMemoryRecord(existing)
+    const metadata = {
+      ...(current.metadata ?? {}),
+      project: input.project?.trim() || undefined,
+      customTags: (input.customTags ?? [])
+        .map(tag => tag.trim())
+        .filter(Boolean)
+        .slice(0, 8)
+    }
+
+    const paperTags = Array.isArray(metadata.paper?.tags)
+      ? metadata.paper.tags.slice(0, 4)
+      : []
+    const mergedTags = [
+      'favorite',
+      ...paperTags,
+      ...(metadata.project ? [metadata.project] : []),
+      ...((metadata.customTags as string[] | undefined) ?? [])
+    ]
+
+    const nextRecord: MemoryRecord = {
+      ...current,
+      tags: Array.from(new Set(mergedTags)).slice(0, 12),
+      metadata,
+      embedding: embedText(
+        `${current.title}\n${current.content}\n${Array.from(
+          new Set(mergedTags)
+        ).join(' ')}`
+      )
+    }
+
+    insertRecord(db, nextRecord)
+    return nextRecord
+  })
+}
+
 export async function addNoteMemory (
   title: string,
   content: string,

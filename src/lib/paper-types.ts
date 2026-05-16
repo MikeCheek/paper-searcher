@@ -217,6 +217,8 @@ export interface MemoryRecord {
     resultCount?: number
     notes?: string[]
     paper?: PaperResult
+    project?: string
+    customTags?: string[]
     [key: string]: unknown
   }
 }

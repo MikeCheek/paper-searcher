@@ -497,7 +497,7 @@ function normalizeArxivSource (
 
 function parseArxivFeed (xml: string): ArxivSource[] {
   return Array.from(xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g))
-    .map(match => {
+    .flatMap(match => {
       const entryXml = match[1]
       const id = extractFirstMatch(entryXml, /<id>([\s\S]*?)<\/id>/)
       const title = decodeXmlEntities(
@@ -505,7 +505,7 @@ function parseArxivFeed (xml: string): ArxivSource[] {
       )
 
       if (!id || !title) {
-        return null
+        return []
       }
 
       const authors = extractAllMatches(
@@ -519,7 +519,7 @@ function parseArxivFeed (xml: string): ArxivSource[] {
         ].filter((value): value is string => Boolean(value)))
       )
 
-      return {
+      return [{
         id,
         arxivId: parseArxivId(id) ?? id,
         title,
@@ -539,9 +539,8 @@ function parseArxivFeed (xml: string): ArxivSource[] {
           categories[0],
         categories,
         comment: extractFirstMatch(entryXml, /<arxiv:comment>([\s\S]*?)<\/arxiv:comment>/)
-      } satisfies ArxivSource
+      } satisfies ArxivSource]
     })
-    .filter((entry): entry is ArxivSource => Boolean(entry))
 }
 
 export async function searchArXiv (

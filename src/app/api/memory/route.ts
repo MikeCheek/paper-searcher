@@ -3,7 +3,8 @@ import {
   addNoteMemory,
   listMemorySnapshot,
   searchMemory,
-  toggleFavoritePaper
+  toggleFavoritePaper,
+  updateFavoritePaperMetadata
 } from '@/lib/vector-memory'
 import type { PaperResult } from '@/lib/paper-types'
 
@@ -38,6 +39,9 @@ export async function POST (request: Request) {
     title?: unknown
     content?: unknown
     tags?: unknown
+    paperId?: unknown
+    project?: unknown
+    customTags?: unknown
   } | null
 
   const action = typeof payload?.action === 'string' ? payload.action : ''
@@ -77,6 +81,47 @@ export async function POST (request: Request) {
     }
 
     const record = await addNoteMemory(title, content, tags)
+
+    return NextResponse.json(
+      { record },
+      {
+        headers: {
+          'Cache-Control': 'no-store'
+        }
+      }
+    )
+  }
+
+  if (action === 'update-favorite-meta') {
+    const paperId =
+      typeof payload?.paperId === 'string' ? payload.paperId.trim() : ''
+    const project =
+      typeof payload?.project === 'string' ? payload.project : undefined
+    const customTags = Array.isArray(payload?.customTags)
+      ? payload.customTags.filter(
+          (tag): tag is string => typeof tag === 'string'
+        )
+      : undefined
+
+    if (!paperId) {
+      return NextResponse.json(
+        { error: 'paperId is required.' },
+        { status: 400 }
+      )
+    }
+
+    const record = await updateFavoritePaperMetadata({
+      paperId,
+      project,
+      customTags
+    })
+
+    if (!record) {
+      return NextResponse.json(
+        { error: 'Favorite paper was not found.' },
+        { status: 404 }
+      )
+    }
 
     return NextResponse.json(
       { record },

@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { ArrowRight, BookSearch, BrainCircuit, Cpu, DatabaseSearch, FileSearch, Globe, LayoutGrid, Settings2, Sparkles } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { ArrowRight, BookSearch, BrainCircuit, Cpu, DatabaseSearch, FileSearch, Globe, LayoutGrid, Mic, Moon, Settings2, Sparkles, Square, Sun } from 'lucide-react';
 import type {
   AppScreen,
   ConversationMessage,
@@ -181,6 +183,46 @@ function formatAgeLabel(ageDays?: number): string | null {
   return years === 1 ? "about 1 year ago" : `about ${years} years ago`;
 }
 
+type RankSortOption = "relevance" | "citations" | "date";
+type RankFilterOption = "all" | "with-code" | "with-dataset";
+
+function getRepoStatusBadge(ageDays?: number): { label: string; tone: string } {
+  if (ageDays === undefined) {
+    return { label: "Unknown freshness", tone: "border-slate-500/40 bg-slate-500/15 text-slate-200" };
+  }
+
+  if (ageDays <= 180) {
+    return { label: "Updated recently", tone: "border-emerald-500/40 bg-emerald-500/15 text-emerald-200" };
+  }
+
+  if (ageDays <= 730) {
+    return { label: "Aging repo", tone: "border-amber-500/40 bg-amber-500/15 text-amber-200" };
+  }
+
+  return { label: "Stale > 2 years", tone: "border-rose-500/40 bg-rose-500/15 text-rose-200" };
+}
+
+function getPackageStatusBadge(status: string, ageDays?: number): { label: string; tone: string } {
+  if (status === "fresh") {
+    return {
+      label: ageDays !== undefined && ageDays <= 180 ? "Updated recently" : "Healthy",
+      tone: "border-emerald-500/40 bg-emerald-500/15 text-emerald-200",
+    };
+  }
+
+  if (status === "stale") {
+    return {
+      label: ageDays !== undefined && ageDays > 730 ? "Stale > 2 years" : "Needs upgrade",
+      tone: "border-rose-500/40 bg-rose-500/15 text-rose-200",
+    };
+  }
+
+  return {
+    label: "Unknown",
+    tone: "border-slate-500/40 bg-slate-500/15 text-slate-200",
+  };
+}
+
 function getPaperTechnology(paper: PaperResult): string {
   const technologyTags = paper.tags.slice(0, 3);
   if (technologyTags.length > 0) {
@@ -193,6 +235,71 @@ function getPackageStalenessLabel(status: string, ageDays?: number): string {
   const ageLabel = formatAgeLabel(ageDays);
   if (!ageLabel) return status;
   return `${status} · ${ageLabel}`;
+}
+
+function formatApaCitation(paper: PaperResult): string {
+  const authors = paper.authors.slice(0, 8).join(", ") || "Unknown";
+  const venue = paper.venue || "Unknown venue";
+  return `${authors} (${paper.year}). ${paper.title}. ${venue}. ${paper.url}`;
+}
+
+function downloadMarkdown(filename: string, content: string): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+  const blobUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = blobUrl;
+  anchor.download = filename;
+  anchor.click();
+  URL.revokeObjectURL(blobUrl);
+}
+
+function groupByRecency(records: MemoryRecord[]): {
+  today: MemoryRecord[];
+  yesterday: MemoryRecord[];
+  previousWeek: MemoryRecord[];
+} {
+  const today: MemoryRecord[] = [];
+  const yesterday: MemoryRecord[] = [];
+  const previousWeek: MemoryRecord[] = [];
+  const now = new Date();
+  const nowDayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+
+  records.forEach((record) => {
+    const createdAt = new Date(record.createdAt).getTime();
+    const dayDiff = Math.floor((nowDayStart - new Date(new Date(createdAt).getFullYear(), new Date(createdAt).getMonth(), new Date(createdAt).getDate()).getTime()) / (1000 * 60 * 60 * 24));
+
+    if (dayDiff <= 0) {
+      today.push(record);
+      return;
+    }
+
+    if (dayDiff === 1) {
+      yesterday.push(record);
+      return;
+    }
+
+    if (dayDiff <= 7) {
+      previousWeek.push(record);
+    }
+  });
+
+  return { today, yesterday, previousWeek };
+}
+
+function getProviderPill(provider: SearchProvider, settings: ResearchSettings): { label: string; dotTone: string } {
+  if (provider === "ollama") {
+    return { label: `Ollama: ${settings.ollamaModel || "default"}`, dotTone: "bg-emerald-400" };
+  }
+
+  if (provider === "openrouter") {
+    return { label: `OpenRouter: ${settings.openrouterModel || "default"}`, dotTone: "bg-cyan-400" };
+  }
+
+  return { label: "Local: offline", dotTone: "bg-slate-300" };
 }
 
 function getPaperSourceBadge(paper: PaperResult): string | null {
@@ -317,15 +424,78 @@ function MemoryCard({
   );
 }
 
+function ResultSkeletonCard() {
+  return (
+    <article className="rounded-2xl border border-white/6 bg-[#121212] p-4">
+      <div className="h-5 w-3/4 animate-pulse rounded bg-white/10" />
+      <div className="mt-3 h-4 w-1/3 animate-pulse rounded bg-white/8" />
+      <div className="mt-4 space-y-2">
+        <div className="h-3 w-full animate-pulse rounded bg-white/8" />
+        <div className="h-3 w-11/12 animate-pulse rounded bg-white/8" />
+        <div className="h-3 w-10/12 animate-pulse rounded bg-white/8" />
+      </div>
+      <div className="mt-4 flex gap-2">
+        <div className="h-7 w-20 animate-pulse rounded-full bg-white/8" />
+        <div className="h-7 w-16 animate-pulse rounded-full bg-white/8" />
+        <div className="h-7 w-16 animate-pulse rounded-full bg-white/8" />
+      </div>
+    </article>
+  );
+}
+
+function StreamingSummaryText({ text, loading }: { text: string; loading: boolean }) {
+  if (!text && loading) {
+    return (
+      <div className="space-y-2">
+        <div className="h-3 w-full animate-pulse rounded bg-white/8" />
+        <div className="h-3 w-11/12 animate-pulse rounded bg-white/8" />
+        <div className="h-3 w-9/12 animate-pulse rounded bg-white/8" />
+      </div>
+    );
+  }
+
+  return (
+    <p className="text-sm leading-relaxed text-slate-300">
+      {text}
+      {loading ? <span className="ml-1 inline-block h-4 w-1 animate-pulse rounded bg-cyan-200 align-middle" /> : null}
+    </p>
+  );
+}
+
+function CollapsibleSection({
+  title,
+  defaultOpen = true,
+  children,
+}: {
+  title: string;
+  defaultOpen?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <details open={defaultOpen} className="rounded-2xl border border-white/6 bg-white/5 p-4">
+      <summary className="cursor-pointer text-xs uppercase tracking-[0.28em] text-slate-500">{title}</summary>
+      <div className="mt-3">{children}</div>
+    </details>
+  );
+}
+
 function PaperCard({
   paper,
   onOpen,
   onToggleFavorite,
+  expanded,
+  onToggleExpanded,
 }: {
   paper: PaperResult;
   onOpen: (paper: PaperResult) => void;
   onToggleFavorite: (paper: PaperResult) => void;
+  expanded: boolean;
+  onToggleExpanded: (paperId: string) => void;
 }) {
+  const preview = paper.abstract.length > 220 && !expanded
+    ? `${paper.abstract.slice(0, 220).trim()}...`
+    : paper.abstract;
+
   return (
     <article className="rounded-2xl border border-white/6 bg-[#121212] p-4">
       <button type="button" onClick={() => onOpen(paper)} className="w-full text-left">
@@ -351,6 +521,16 @@ function PaperCard({
           <div className="text-sm text-slate-400">{paper.relevance.toFixed(2)}%</div>
         </div>
       </button>
+      <p className="mt-3 text-sm leading-6 text-slate-300">{preview}</p>
+      {paper.abstract.length > 220 ? (
+        <button
+          type="button"
+          onClick={() => onToggleExpanded(paper.id)}
+          className="mt-2 text-xs uppercase tracking-[0.24em] text-cyan-200 hover:text-cyan-100"
+        >
+          {expanded ? "Read less" : "Read more"}
+        </button>
+      ) : null}
       <div className="mt-3 flex flex-wrap gap-2">
         <button
           type="button"
@@ -383,14 +563,17 @@ function PaperCard({
 
 function PaperModal({
   paper,
+  summary,
   onClose,
   onToggleFavorite,
 }: {
   paper: PaperResult;
+  summary: string;
   onClose: () => void;
   onToggleFavorite: (paper: PaperResult) => void;
 }) {
   const repoAgeLabel = formatAgeLabel(paper.codeAudit?.ageDays);
+  const repoBadge = getRepoStatusBadge(paper.codeAudit?.ageDays);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4 py-6 backdrop-blur-sm" onClick={onClose}>
@@ -427,10 +610,12 @@ function PaperModal({
 
         <div className="grid gap-6 overflow-y-auto px-6 py-5 lg:grid-cols-[1.4fr_1fr]">
           <div className="space-y-5">
-            <section className="rounded-2xl border border-white/6 bg-white/5 p-4">
-              <p className="text-xs uppercase tracking-[0.28em] text-slate-500">Abstract</p>
-              <p className="mt-3 text-sm leading-7 text-slate-300">{paper.abstract}</p>
-            </section>
+            <CollapsibleSection title="LLM summary" defaultOpen>
+              <p className="text-sm leading-7 text-slate-300">{summary || "Summary appears after running a search."}</p>
+            </CollapsibleSection>
+            <CollapsibleSection title="Abstract" defaultOpen>
+              <p className="text-sm leading-7 text-slate-300">{paper.abstract}</p>
+            </CollapsibleSection>
           </div>
 
           <div className="space-y-4">
@@ -445,26 +630,36 @@ function PaperModal({
               </div>
             </section>
 
-            <section className="rounded-2xl border border-white/6 bg-white/5 p-4 text-sm leading-6 text-slate-300">
-              <p className="text-xs uppercase tracking-[0.28em] text-slate-500">Repository audit</p>
+            <CollapsibleSection title="Code audit" defaultOpen>
               {paper.codeAudit ? (
                 <div className="mt-3 space-y-3">
                   <p><span className="text-slate-500">Repo:</span> {paper.codeAudit.repoName}</p>
-                  <p><span className="text-slate-500">Freshness:</span> {repoAgeLabel ?? "recently"}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={`rounded-full border px-2.5 py-1 text-[10px] uppercase tracking-[0.24em] ${repoBadge.tone}`}>
+                      {repoBadge.label}
+                    </span>
+                    <span className="text-xs text-slate-400">{repoAgeLabel ?? "recently"}</span>
+                  </div>
                   {paper.codeAudit.packageAudits.length > 0 ? (
                     <div className="space-y-2">
-                      {paper.codeAudit.packageAudits.map((pkg) => (
-                        <div key={pkg.name} className="rounded-2xl border border-white/6 bg-black/20 px-3 py-2 text-xs text-slate-300">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-medium text-white">{pkg.name}</span>
-                            <span>{getPackageStalenessLabel(pkg.status, pkg.ageDays)}</span>
+                      {paper.codeAudit.packageAudits.map((pkg) => {
+                        const packageBadge = getPackageStatusBadge(pkg.status, pkg.ageDays);
+                        return (
+                          <div key={pkg.name} className="rounded-2xl border border-white/6 bg-black/20 px-3 py-2 text-xs text-slate-300">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-white">{pkg.name}</span>
+                              <span className={`rounded-full border px-2.5 py-1 text-[10px] uppercase tracking-[0.2em] ${packageBadge.tone}`}>
+                                {packageBadge.label}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-slate-400">
+                              Declared: {pkg.declaredVersion}
+                              {` · ${getPackageStalenessLabel(pkg.status, pkg.ageDays)}`}
+                              {pkg.latestVersion ? ` · Latest: ${pkg.latestVersion}` : ""}
+                            </p>
                           </div>
-                          <p className="mt-1 text-slate-400">
-                            Declared: {pkg.declaredVersion}
-                            {pkg.latestVersion ? ` · Latest: ${pkg.latestVersion}` : ""}
-                          </p>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <p className="text-slate-400">No package dependency audit was available.</p>
@@ -473,7 +668,7 @@ function PaperModal({
               ) : (
                 <p className="mt-3 text-slate-400">No repository audit was available for this paper.</p>
               )}
-            </section>
+            </CollapsibleSection>
 
             <section className="rounded-2xl border border-white/6 bg-white/5 p-4 text-sm leading-6 text-slate-300">
               <p className="text-xs uppercase tracking-[0.28em] text-slate-500">Tags</p>
@@ -585,6 +780,7 @@ export function PaperSearchDashboard() {
   const [streamMessage, setStreamMessage] = useState("Ready to search.");
   const [streamLeads, setStreamLeads] = useState<ResearchLead[]>([]);
   const [voiceState, setVoiceState] = useState<"idle" | "listening" | "unsupported">("idle");
+  const [voiceDraft, setVoiceDraft] = useState("");
   const [memorySnapshot, setMemorySnapshot] = useState<MemorySnapshot>({ recentSearches: [], starredPapers: [], notes: [], conversations: [] });
   const [memoryMatches, setMemoryMatches] = useState<MemorySearchMatch[]>([]);
   const [noteTitle, setNoteTitle] = useState("Research note");
@@ -594,13 +790,54 @@ export function PaperSearchDashboard() {
   const [researchSettings, setResearchSettings] = useState(defaultResearchSettings);
   const [machineProfile] = useState<MachineProfile | null>(() => detectMachineProfile());
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [rankSort, setRankSort] = useState<RankSortOption>("relevance");
+  const [rankFilter, setRankFilter] = useState<RankFilterOption>("all");
+  const [expandedResultCards, setExpandedResultCards] = useState<Record<string, boolean>>({});
+  const [favoriteMetaDrafts, setFavoriteMetaDrafts] = useState<Record<string, { project: string; customTags: string }>>({});
+  const [providerTest, setProviderTest] = useState<{ state: "idle" | "testing" | "ok" | "error"; message: string }>({
+    state: "idle",
+    message: "",
+  });
+  const [openrouterKeyDraft, setOpenrouterKeyDraft] = useState("");
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
+
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const voiceRecognitionRef = useRef<{
+    stop: () => void;
+  } | null>(null);
 
   const activeSettings = researchSettings;
-  const currentResults = useMemo(() => results, [results]);
+  const currentResults = useMemo(() => {
+    const filtered = results.filter((paper) => {
+      if (rankFilter === "with-code") {
+        return Boolean(paper.codeUrl);
+      }
+
+      if (rankFilter === "with-dataset") {
+        return Boolean(paper.datasetUrl);
+      }
+
+      return true;
+    });
+
+    return [...filtered].sort((left, right) => {
+      if (rankSort === "citations") {
+        return (right.citationCount ?? 0) - (left.citationCount ?? 0);
+      }
+
+      if (rankSort === "date") {
+        return right.year - left.year;
+      }
+
+      return right.relevance - left.relevance;
+    });
+  }, [rankFilter, rankSort, results]);
   const compactSearchMode = loading || currentResults.length > 0 || Boolean(response);
   const displayedLeads = response?.leads ?? streamLeads;
   const displayedTrace = response?.trace ?? traceEntries;
   const summaryText = response?.summary ?? streamSummary ?? "Run a query to get a ranked shortlist with code and dataset enrichment.";
+  const groupedRecentSearches = useMemo(() => groupByRecency(memorySnapshot.recentSearches), [memorySnapshot.recentSearches]);
+  const providerPill = getProviderPill(activeSettings.provider, activeSettings);
   const recommendedLocalBrain = chooseLocalBrain(machineProfile);
   const localBrainChoices = orderLocalBrainOptions(recommendedLocalBrain);
   const activeConversation = useMemo(() => {
@@ -627,12 +864,25 @@ export function PaperSearchDashboard() {
     settings: "Settings",
   };
 
+  const starredProjects = useMemo(() => {
+    const uniqueProjects = new Set<string>();
+    memorySnapshot.starredPapers.forEach((record) => {
+      const project = typeof record.metadata?.project === "string" ? record.metadata.project.trim() : "";
+      if (project) {
+        uniqueProjects.add(project);
+      }
+    });
+    return Array.from(uniqueProjects).sort((left, right) => left.localeCompare(right));
+  }, [memorySnapshot.starredPapers]);
+
   useEffect(() => {
     let cancelled = false;
 
     async function loadStoredSettings() {
       try {
         const stored = window.localStorage.getItem("ai-research-assistant-settings");
+        const storedTheme = window.localStorage.getItem("ai-research-assistant-theme");
+
         if (stored) {
           const parsed = JSON.parse(stored) as Partial<ResearchSettings>;
           setResearchSettings((current) => ({
@@ -641,6 +891,10 @@ export function PaperSearchDashboard() {
             provider: parsed.provider ?? current.provider,
             useOnlineSources: parsed.useOnlineSources ?? current.useOnlineSources,
           }));
+        }
+
+        if (storedTheme === "light" || storedTheme === "dark") {
+          setTheme(storedTheme);
         }
       } catch {
         // ignore storage issues
@@ -668,6 +922,35 @@ export function PaperSearchDashboard() {
   }, [activeSettings]);
 
   useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    document.documentElement.classList.toggle("light", theme === "light");
+    window.localStorage.setItem("ai-research-assistant-theme", theme);
+  }, [theme]);
+
+  useEffect(() => {
+    setFavoriteMetaDrafts((current) => {
+      const next = { ...current };
+
+      memorySnapshot.starredPapers.forEach((record) => {
+        if (next[record.id]) {
+          return;
+        }
+
+        next[record.id] = {
+          project: typeof record.metadata?.project === "string" ? record.metadata.project : "",
+          customTags: Array.isArray(record.metadata?.customTags) ? record.metadata.customTags.join(", ") : "",
+        };
+      });
+
+      return next;
+    });
+  }, [memorySnapshot.starredPapers]);
+
+  useEffect(() => {
     if (!selectedPaper) return;
 
     const onKeyDown = (event: KeyboardEvent) => {
@@ -679,6 +962,26 @@ export function PaperSearchDashboard() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selectedPaper]);
+
+  useEffect(() => {
+    if (!selectedPaper || typeof document === "undefined") {
+      return;
+    }
+
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    return () => {
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [selectedPaper]);
+
+  useEffect(() => {
+    return () => {
+      searchAbortRef.current?.abort();
+      voiceRecognitionRef.current?.stop();
+    };
+  }, []);
 
   async function refreshMemory(queryText?: string) {
     const url = queryText ? `/api/memory?query=${encodeURIComponent(queryText)}&limit=6` : "/api/memory";
@@ -699,6 +1002,10 @@ export function PaperSearchDashboard() {
     const text = query.trim();
     if (!text) return;
 
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+
     setLoading(true);
     setResults([]);
     setResponse(null);
@@ -714,6 +1021,7 @@ export function PaperSearchDashboard() {
       const res = await fetch('/api/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           query: text,
           provider: activeSettings.provider,
@@ -839,15 +1147,25 @@ export function PaperSearchDashboard() {
       await refreshMemory(text);
       setQuery(text);
       setScreen("search");
-    } catch {
+    } catch (error) {
+      if ((error as { name?: string }).name === "AbortError") {
+        setStreamMessage("Search stopped.");
+      }
       setResults([]);
       setResponse(null);
       setTraceEntries([]);
       setStreamSummary("");
       setStreamLeads([]);
     } finally {
+      searchAbortRef.current = null;
       setLoading(false);
     }
+  }
+
+  function stopGeneration() {
+    searchAbortRef.current?.abort();
+    setLoading(false);
+    setStreamMessage("Generation stopped by user.");
   }
 
   async function toggleFavorite(paper: PaperResult) {
@@ -887,6 +1205,91 @@ export function PaperSearchDashboard() {
     }
   }
 
+  async function saveFavoriteMetadata(recordId: string, paperId: string) {
+    const draft = favoriteMetaDrafts[recordId];
+    if (!draft) {
+      return;
+    }
+
+    setMemoryBusy(true);
+    try {
+      await fetch("/api/memory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "update-favorite-meta",
+          paperId,
+          project: draft.project,
+          customTags: parseTags(draft.customTags),
+        }),
+      });
+      await refreshMemory(response?.query || query);
+    } finally {
+      setMemoryBusy(false);
+    }
+  }
+
+  async function runProviderTest(provider: "openrouter" | "ollama") {
+    setProviderTest({ state: "testing", message: "Testing connection..." });
+
+    try {
+      const res = await fetch("/api/provider-test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider,
+          baseUrl: activeSettings.ollamaBaseUrl,
+          model: activeSettings.ollamaModel,
+          apiKey: openrouterKeyDraft,
+        }),
+      });
+
+      const payload = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; message?: string };
+      if (payload.ok) {
+        setProviderTest({ state: "ok", message: payload.message ?? "Connection succeeded." });
+      } else {
+        setProviderTest({ state: "error", message: payload.error ?? "Connection failed." });
+      }
+    } catch {
+      setProviderTest({ state: "error", message: "Connection test failed due to a network error." });
+    }
+  }
+
+  async function copyToClipboard(text: string) {
+    if (typeof navigator === "undefined" || !navigator.clipboard) {
+      return;
+    }
+
+    await navigator.clipboard.writeText(text);
+  }
+
+  function exportPaperNotes(record: MemoryRecord) {
+    const paper = record.metadata?.paper as PaperResult | undefined;
+    if (!paper) {
+      return;
+    }
+
+    const md = [
+      `# ${paper.title}`,
+      "",
+      `- Year: ${paper.year}`,
+      `- Venue: ${paper.venue}`,
+      `- URL: ${paper.url}`,
+      `- Authors: ${paper.authors.join(", ")}`,
+      "",
+      "## Summary",
+      summaryText || "No summary available.",
+      "",
+      "## Why it matched",
+      ...paper.reasons.map((reason) => `- ${reason}`),
+      "",
+      "## Abstract",
+      paper.abstract,
+    ].join("\n");
+
+    downloadMarkdown(`${slugify(paper.title) || paper.id}-notes.md`, md);
+  }
+
   function startVoiceInput() {
     if (typeof window === "undefined") return;
 
@@ -899,6 +1302,7 @@ export function PaperSearchDashboard() {
         onerror: (() => void) | null;
         onend: (() => void) | null;
         start: () => void;
+        stop: () => void;
       };
       webkitSpeechRecognition?: new () => {
         lang: string;
@@ -908,6 +1312,7 @@ export function PaperSearchDashboard() {
         onerror: (() => void) | null;
         onend: (() => void) | null;
         start: () => void;
+        stop: () => void;
       };
     };
 
@@ -921,6 +1326,8 @@ export function PaperSearchDashboard() {
     recognition.lang = "en-US";
     recognition.interimResults = true;
     recognition.continuous = false;
+    voiceRecognitionRef.current = recognition;
+    setVoiceDraft("");
     setVoiceState("listening");
 
     recognition.onresult = (event) => {
@@ -928,18 +1335,35 @@ export function PaperSearchDashboard() {
         .map((result) => result[0]?.transcript ?? "")
         .join(" ")
         .trim();
-      if (transcript) setQuery(transcript);
+      if (transcript) setVoiceDraft(transcript);
     };
 
     recognition.onerror = () => setVoiceState("idle");
-    recognition.onend = () => setVoiceState("idle");
+    recognition.onend = () => {
+      setVoiceState("idle");
+      voiceRecognitionRef.current = null;
+    };
     recognition.start();
   }
 
+  function stopVoiceInput() {
+    voiceRecognitionRef.current?.stop();
+    setVoiceState("idle");
+  }
+
+  function applyVoiceDraft() {
+    if (!voiceDraft.trim()) {
+      return;
+    }
+
+    setQuery(voiceDraft.trim());
+    setVoiceDraft("");
+  }
+
   return (
-    <div className="flex min-h-screen w-full gap-4 bg-[#121212] p-4 font-sans text-slate-300">
-      <aside className="flex w-72 flex-col gap-4">
-        <div className="flex flex-1 flex-col rounded-3xl border border-white/5 bg-[#1c1c1c] p-4">
+    <div className="dashboard-shell flex min-h-screen w-full gap-4 p-4 font-sans text-slate-300">
+      <aside className="dashboard-rail flex w-72 flex-col gap-4 p-4">
+        <div className="dashboard-card flex flex-1 flex-col p-4">
           <div className="mb-8 flex items-center gap-3 px-2">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-100">
               <BrainCircuit className="h-4 w-4" />
@@ -984,48 +1408,56 @@ export function PaperSearchDashboard() {
         </div>
 
         <div className="grid grid-cols-2 gap-3">
-          <div className="rounded-2xl border border-white/5 bg-[#1c1c1c] p-4">
+          <div className="dashboard-card p-4">
             <div className="text-2xl font-semibold text-slate-200">{stats.searches}</div>
             <div className="mt-1 text-[11px] uppercase tracking-wider text-slate-500">searches</div>
           </div>
-          <div className="rounded-2xl border border-white/5 bg-[#1c1c1c] p-4">
+          <div className="dashboard-card p-4">
             <div className="text-2xl font-semibold text-slate-200">{stats.starred}</div>
             <div className="mt-1 text-[11px] uppercase tracking-wider text-slate-500">starred</div>
           </div>
-          <div className="rounded-2xl border border-white/5 bg-[#1c1c1c] p-4">
+          <div className="dashboard-card p-4">
             <div className="text-2xl font-semibold text-slate-200">{stats.withCode}</div>
             <div className="mt-1 text-[11px] uppercase tracking-wider text-slate-500">with code</div>
           </div>
-          <div className="rounded-2xl border border-white/5 bg-[#1c1c1c] p-4">
+          <div className="dashboard-card p-4">
             <div className="text-2xl font-semibold text-slate-200">{stats.datasets}</div>
             <div className="mt-1 text-[11px] uppercase tracking-wider text-slate-500">datasets</div>
           </div>
         </div>
       </aside>
 
-      <main className="flex flex-1 flex-col gap-4">
-        <header className="flex items-center justify-between px-2 py-1">
+      <main className="dashboard-stage flex flex-1 flex-col gap-4">
+        <header className="dashboard-panel flex items-center justify-between px-4 py-3">
           <div className="flex items-center gap-3">
             <Sparkles className="h-4 w-4 text-cyan-300" />
             <h2 className="text-xl font-medium text-slate-200">{screenTitles[screen]}</h2>
           </div>
           <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2 rounded-full border border-white/5 bg-[#1c1c1c] px-3 py-1.5 text-xs">
+            <div className="dashboard-chip flex items-center gap-2 px-3 py-1.5 text-xs">
+              <span className={`h-2 w-2 rounded-full ${providerPill.dotTone}`} />
               <Globe className="h-3.5 w-3.5 text-emerald-400" />
-              <span className="text-slate-400">local · offline</span>
+              <span className="text-slate-300">{providerPill.label}</span>
             </div>
-            <button type="button" className="inline-flex items-center gap-2 rounded-lg border border-white/5 bg-[#1c1c1c] px-3 py-2 text-slate-400">
+            <button
+              type="button"
+              onClick={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
+              className="dashboard-action inline-flex items-center gap-2 px-3 py-2 text-slate-400"
+              aria-label="Toggle theme"
+            >
+              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              {theme === "dark" ? "Light" : "Dark"}
+            </button>
+            <button type="button" onClick={() => setScreen("settings")} className="dashboard-action inline-flex items-center gap-2 px-3 py-2 text-slate-400">
               <Settings2 className="h-4 w-4" />
-              View
+              Settings
             </button>
           </div>
         </header>
 
         {screen === "search" ? (
           <>
-            <section className={`relative overflow-hidden rounded-4xl border border-white/5 bg-[#1c1c1c] ${compactSearchMode ? "p-4" : "p-6"}`}>
-              <div className="pointer-events-none absolute -right-10 -top-10 h-28 w-28 rounded-full bg-cyan-500/10 blur-3xl" />
-              <div className="pointer-events-none absolute -bottom-10 left-1/3 h-24 w-24 rounded-full bg-indigo-500/10 blur-3xl" />
+            <section className={`dashboard-panel dashboard-hero relative ${compactSearchMode ? "p-4" : "p-6"}`}>
               <div className="mb-4 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-[0.2em] text-slate-500">
                   <FileSearch className="h-3.5 w-3.5" />
@@ -1049,11 +1481,11 @@ export function PaperSearchDashboard() {
                 </div>
               </div>
               <div className={`flex gap-4 ${compactSearchMode ? "items-start" : "items-stretch"}`}>
-                <div className="flex flex-1 rounded-2xl border border-white/10 bg-[#121212] p-4">
+                <div className="dashboard-composer flex flex-1 p-4">
                   <textarea
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    className="w-full resize-none bg-transparent leading-relaxed text-slate-200 outline-none"
+                    className="dashboard-input w-full resize-none bg-transparent leading-relaxed text-slate-200 outline-none"
                     rows={compactSearchMode ? 2 : 3}
                   />
                   <div className="flex flex-col justify-center opacity-40">
@@ -1067,28 +1499,75 @@ export function PaperSearchDashboard() {
                     type="button"
                     onClick={() => void submitSearch()}
                     disabled={loading}
-                    className="flex items-center gap-2 rounded-xl border border-white/10 bg-[#2d2d2d] px-6 py-3 text-white hover:bg-[#3d3d3d]"
+                    className="dashboard-action dashboard-action--primary flex items-center gap-2 px-6 py-3"
                   >
                     <BookSearch className="h-4 w-4" /> {loading ? "Searching..." : "Search"}
                   </button>
+                  {loading ? (
+                    <button
+                      type="button"
+                      onClick={stopGeneration}
+                      className="dashboard-action flex items-center gap-2 px-6 py-3"
+                    >
+                      <Square className="h-4 w-4" /> Stop generation
+                    </button>
+                  ) : null}
                   {searchMode === "chat" ? (
                     <button
                       type="button"
                       onClick={() => setActiveConversationId(null)}
-                      className="flex items-center gap-2 rounded-xl border border-white/5 bg-[#1c1c1c] px-6 py-3 hover:bg-[#2d2d2d]"
+                      className="dashboard-action flex items-center gap-2 px-6 py-3"
                     >
                       <Sparkles className="h-4 w-4" /> New thread
                     </button>
                   ) : null}
                   <button
                     type="button"
-                    onClick={() => startVoiceInput()}
-                    className="flex items-center gap-2 rounded-xl border border-white/5 bg-[#1c1c1c] px-6 py-3 hover:bg-[#2d2d2d]"
+                    onClick={() => (voiceState === "listening" ? stopVoiceInput() : startVoiceInput())}
+                    className="dashboard-action flex items-center gap-2 px-6 py-3"
                   >
-                    <Cpu className="h-4 w-4" /> {voiceState === "listening" ? "Listening..." : voiceState === "unsupported" ? "Voice unavailable" : "Voice"}
+                    {voiceState === "listening" ? (
+                      <span className="relative inline-flex h-4 w-4">
+                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-cyan-300/70" />
+                        <Mic className="relative h-4 w-4 text-cyan-100" />
+                      </span>
+                    ) : (
+                      <Cpu className="h-4 w-4" />
+                    )}
+                    {voiceState === "listening" ? "Listening..." : voiceState === "unsupported" ? "Voice unavailable" : "Voice"}
                   </button>
                 </div>
               </div>
+
+              {(voiceState === "listening" || voiceDraft) ? (
+                <div className="mt-4 rounded-2xl border border-cyan-500/20 bg-cyan-500/10 p-3">
+                  <div className="flex items-center justify-between gap-3 text-[10px] uppercase tracking-[0.24em] text-cyan-100">
+                    <span>{voiceState === "listening" ? "Listening now" : "Transcription ready"}</span>
+                    {voiceState === "listening" ? (
+                      <button type="button" onClick={stopVoiceInput} className="text-cyan-100 hover:text-white">Stop</button>
+                    ) : null}
+                  </div>
+                  <p className="mt-2 text-sm text-cyan-50">{voiceDraft || "Speak your research need..."}</p>
+                  {voiceDraft ? (
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={applyVoiceDraft}
+                        className="rounded-full border border-cyan-300/30 bg-cyan-300/15 px-3 py-1.5 text-xs uppercase tracking-[0.2em] text-cyan-50"
+                      >
+                        Use transcript
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setVoiceDraft("")}
+                        className="rounded-full border border-white/15 bg-black/20 px-3 py-1.5 text-xs uppercase tracking-[0.2em] text-slate-200"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
               {!compactSearchMode ? (
                 <div className="mt-4 space-y-2">
@@ -1097,7 +1576,7 @@ export function PaperSearchDashboard() {
                       key={text}
                       type="button"
                       onClick={() => setQuery(text)}
-                      className="block w-full rounded-2xl border border-white/5 bg-[#242424] px-5 py-3 text-left text-sm text-slate-400 hover:bg-[#2d2d2d]"
+                      className="dashboard-action block w-full rounded-2xl px-5 py-3 text-left text-sm text-slate-400"
                     >
                       {text}
                     </button>
@@ -1114,7 +1593,7 @@ export function PaperSearchDashboard() {
               )}
 
               {!compactSearchMode ? (
-                <div className="mt-4 rounded-2xl border border-white/8 bg-slate-900/50 p-3 text-sm text-slate-300">
+                <div className="dashboard-card mt-4 p-3 text-sm text-slate-300">
                   <p className="text-xs uppercase tracking-[0.28em] text-slate-500">Configuration</p>
                   <div className="mt-2 grid gap-2 sm:grid-cols-2">
                     <div><span className="text-slate-400">Provider:</span> <span className="font-medium text-white">{activeSettings.provider}</span></div>
@@ -1128,8 +1607,8 @@ export function PaperSearchDashboard() {
               ) : null}
             </section>
 
-            <div className="grid min-h-0 flex-1 grid-cols-[1fr_1.5fr] gap-4">
-              <section className="flex flex-col overflow-y-auto rounded-4xl border border-white/5 bg-[#1c1c1c] p-6">
+            <div className="dashboard-grid dashboard-grid--dual min-h-0 flex-1">
+              <section className="dashboard-panel flex flex-col p-6">
                 <div className="mb-6 flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <BrainCircuit className="h-4 w-4 text-cyan-300" />
@@ -1141,12 +1620,12 @@ export function PaperSearchDashboard() {
                   </span>
                 </div>
 
-                <div className="mb-4 rounded-2xl border border-white/5 bg-[#121212] p-5 text-sm leading-relaxed text-slate-400">
-                  {summaryText}
+                <div className="dashboard-card mb-4 p-5 text-sm leading-relaxed text-slate-400">
+                  <StreamingSummaryText text={summaryText} loading={loading} />
                 </div>
 
                 {searchMode === "chat" ? (
-                  <div className="mb-4 rounded-2xl border border-white/6 bg-white/5 p-4">
+                  <div className="dashboard-card mb-4 p-4">
                     <div className="mb-3 flex items-center justify-between gap-3 text-[10px] uppercase tracking-[0.28em] text-slate-500">
                       <span>Conversation history</span>
                       <span>{activeConversation?.messages.length ?? 0} messages</span>
@@ -1155,7 +1634,7 @@ export function PaperSearchDashboard() {
                   </div>
                 ) : null}
 
-                <div className="mb-6 rounded-2xl border border-white/6 bg-white/5 px-4 py-3 text-sm text-slate-300">
+                <div className="dashboard-chip mb-6 px-4 py-3 text-sm text-slate-300">
                   {streamMessage}
                 </div>
 
@@ -1184,7 +1663,7 @@ export function PaperSearchDashboard() {
                       {displayedTrace.length > 0 ? displayedTrace.map((entry) => (
                         <TraceCard key={entry.id} entry={entry} />
                       )) : (
-                        <div className="rounded-2xl border border-dashed border-white/6 bg-[#121212] p-4 text-sm text-slate-400">
+                        <div className="dashboard-card rounded-2xl border-dashed border-white/6 p-4 text-sm text-slate-400">
                           Run a search to see the planner, memory, retrieval, internet search, and repository audit steps.
                         </div>
                       )}
@@ -1203,7 +1682,7 @@ export function PaperSearchDashboard() {
                       {displayedLeads.length > 0 ? displayedLeads.map((lead) => (
                         <LeadCard key={`${lead.kind}:${lead.url}`} lead={lead} />
                       )) : (
-                        <div className="rounded-2xl border border-dashed border-white/6 bg-[#121212] p-4 text-sm text-slate-400">
+                        <div className="dashboard-card rounded-2xl border-dashed border-white/6 p-4 text-sm text-slate-400">
                           Web leads from papers, repositories, and packages will appear here.
                         </div>
                       )}
@@ -1212,18 +1691,36 @@ export function PaperSearchDashboard() {
                 </div>
               </section>
 
-              <section className="flex flex-col rounded-4xl border border-white/5 bg-[#1c1c1c] p-6 min-w-0">
+              <section className="dashboard-panel flex flex-col min-w-0 p-6">
                 <div className="mb-6 flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <LayoutGrid className="h-4 w-4 text-cyan-300" />
                     <h3 className="font-medium text-slate-200">Ranked results</h3>
                   </div>
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <select
+                      value={rankSort}
+                      onChange={(event) => setRankSort(event.target.value as RankSortOption)}
+                      className="rounded-full border border-white/10 bg-black/30 px-3 py-1.5 text-[10px] uppercase tracking-[0.2em] text-slate-200"
+                    >
+                      <option value="relevance">Sort: Relevance</option>
+                      <option value="citations">Sort: Citation count</option>
+                      <option value="date">Sort: Publication date</option>
+                    </select>
+                    <select
+                      value={rankFilter}
+                      onChange={(event) => setRankFilter(event.target.value as RankFilterOption)}
+                      className="rounded-full border border-white/10 bg-black/30 px-3 py-1.5 text-[10px] uppercase tracking-[0.2em] text-slate-200"
+                    >
+                      <option value="all">Filter: All papers</option>
+                      <option value="with-code">Filter: Code only</option>
+                      <option value="with-dataset">Filter: Dataset only</option>
+                    </select>
                     <button
                       type="button"
                       onClick={() => exportBibTeX(currentResults)}
                       disabled={currentResults.length === 0}
-                      className="rounded-full border border-white/6 bg-white/5 px-3 py-1 text-[10px] uppercase tracking-[0.24em] text-slate-300 disabled:opacity-50"
+                      className="dashboard-action rounded-full px-3 py-1 text-[10px] uppercase tracking-[0.24em] text-slate-300 disabled:opacity-50"
                     >
                       Export BibTeX
                     </button>
@@ -1232,7 +1729,13 @@ export function PaperSearchDashboard() {
                 </div>
 
                 <div className="flex-1 overflow-auto">
-                  {currentResults.length === 0 ? (
+                  {loading ? (
+                    <div className="space-y-4 p-2">
+                      {Array.from({ length: 4 }).map((_, index) => (
+                        <ResultSkeletonCard key={`result-skeleton-${index}`} />
+                      ))}
+                    </div>
+                  ) : currentResults.length === 0 ? (
                     <div className="flex h-full flex-col items-center justify-center p-8 text-center">
                       <FileSearch className="mb-4 h-10 w-10 opacity-20 text-white" />
                       <p className="max-w-75 text-sm text-slate-500">No results yet. Run a query above.</p>
@@ -1245,6 +1748,13 @@ export function PaperSearchDashboard() {
                           paper={paper}
                           onOpen={setSelectedPaper}
                           onToggleFavorite={toggleFavorite}
+                          expanded={Boolean(expandedResultCards[paper.id])}
+                          onToggleExpanded={(paperId) =>
+                            setExpandedResultCards((current) => ({
+                              ...current,
+                              [paperId]: !current[paperId],
+                            }))
+                          }
                         />
                       ))}
                     </div>
@@ -1254,55 +1764,183 @@ export function PaperSearchDashboard() {
             </div>
           </>
         ) : screen === "library" ? (
-          <section className="grid flex-1 min-h-0 gap-4 xl:grid-cols-[1fr_1fr]">
-            <div className="flex min-h-0 flex-col overflow-hidden rounded-4xl border border-white/5 bg-[#1c1c1c] p-6">
+          <section className="dashboard-grid dashboard-grid--dual flex-1 min-h-0 gap-4 xl:grid-cols-[1fr_1fr]">
+            <div className="dashboard-panel flex min-h-0 flex-col overflow-hidden p-6">
               <div className="mb-4 flex items-center justify-between">
                 <h3 className="font-medium text-slate-200">Recent searches</h3>
                 <span className="text-[10px] uppercase text-slate-500">{memorySnapshot.recentSearches.length}</span>
               </div>
               <div className="space-y-3 overflow-auto pr-1">
-                {memorySnapshot.recentSearches.length > 0 ? memorySnapshot.recentSearches.map((record) => (
-                  <MemoryCard
-                    key={record.id}
-                    record={record}
-                    onClick={(item) => {
-                      if (item.metadata?.query) setQuery(item.metadata.query);
-                      setScreen("search");
-                    }}
-                  />
-                )) : (
+                {memorySnapshot.recentSearches.length > 0 ? (
+                  <>
+                    {groupedRecentSearches.today.length > 0 ? (
+                      <div className="space-y-3">
+                        <p className="text-[10px] uppercase tracking-[0.24em] text-slate-500">Today</p>
+                        {groupedRecentSearches.today.map((record) => (
+                          <MemoryCard
+                            key={record.id}
+                            record={record}
+                            onClick={(item) => {
+                              if (item.metadata?.query) setQuery(item.metadata.query);
+                              setScreen("search");
+                            }}
+                          />
+                        ))}
+                      </div>
+                    ) : null}
+
+                    {groupedRecentSearches.yesterday.length > 0 ? (
+                      <div className="space-y-3">
+                        <p className="text-[10px] uppercase tracking-[0.24em] text-slate-500">Yesterday</p>
+                        {groupedRecentSearches.yesterday.map((record) => (
+                          <MemoryCard
+                            key={record.id}
+                            record={record}
+                            onClick={(item) => {
+                              if (item.metadata?.query) setQuery(item.metadata.query);
+                              setScreen("search");
+                            }}
+                          />
+                        ))}
+                      </div>
+                    ) : null}
+
+                    {groupedRecentSearches.previousWeek.length > 0 ? (
+                      <div className="space-y-3">
+                        <p className="text-[10px] uppercase tracking-[0.24em] text-slate-500">Previous 7 days</p>
+                        {groupedRecentSearches.previousWeek.map((record) => (
+                          <MemoryCard
+                            key={record.id}
+                            record={record}
+                            onClick={(item) => {
+                              if (item.metadata?.query) setQuery(item.metadata.query);
+                              setScreen("search");
+                            }}
+                          />
+                        ))}
+                      </div>
+                    ) : null}
+                  </>
+                ) : (
                   <div className="rounded-2xl border border-dashed border-white/5 bg-[#121212] p-8 text-center text-slate-400">No searches stored yet.</div>
                 )}
               </div>
             </div>
 
-            <div className="flex min-h-0 flex-col gap-4 overflow-hidden rounded-4xl border border-white/5 bg-[#1c1c1c] p-6">
+            <div className="dashboard-panel flex min-h-0 flex-col gap-4 overflow-hidden p-6">
               <div>
                 <div className="mb-4 flex items-center justify-between">
                   <h3 className="font-medium text-slate-200">Starred papers</h3>
                   <span className="text-[10px] uppercase text-slate-500">{memorySnapshot.starredPapers.length}</span>
                 </div>
+                {starredProjects.length > 0 ? (
+                  <div className="mb-3 flex flex-wrap gap-2">
+                    {starredProjects.map((project) => (
+                      <span key={project} className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[10px] uppercase tracking-[0.2em] text-emerald-100">
+                        {project}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
                 <div className="max-h-[30vh] space-y-3 overflow-auto pr-1">
-                  {memorySnapshot.starredPapers.length > 0 ? memorySnapshot.starredPapers.map((record) => (
-                    <MemoryCard
-                      key={record.id}
-                      record={record}
-                      onClick={(item) => {
-                        const paper = item.metadata?.paper;
-                        if (paper) {
-                          setResults([paper]);
-                          setResponse((current) => (current ? { ...current, results: [paper] } : current));
-                          setScreen("search");
-                        }
-                      }}
-                    />
-                  )) : (
+                  {memorySnapshot.starredPapers.length > 0 ? memorySnapshot.starredPapers.map((record) => {
+                    const paper = record.metadata?.paper as PaperResult | undefined;
+                    const draft = favoriteMetaDrafts[record.id] ?? { project: "", customTags: "" };
+
+                    return (
+                      <div key={record.id} className="rounded-2xl border border-white/6 bg-[#121212] p-4">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!paper) return;
+                            setResults([paper]);
+                            setResponse((current) => (current ? { ...current, results: [paper] } : current));
+                            setScreen("search");
+                          }}
+                          className="w-full text-left"
+                        >
+                          <h4 className="text-sm font-semibold text-white">{record.title}</h4>
+                          <p className="mt-2 text-xs text-slate-400">{formatDate(record.createdAt)}</p>
+                        </button>
+
+                        <div className="mt-3 grid gap-2">
+                          <input
+                            value={draft.project}
+                            onChange={(event) =>
+                              setFavoriteMetaDrafts((current) => ({
+                                ...current,
+                                [record.id]: {
+                                  ...(current[record.id] ?? { project: "", customTags: "" }),
+                                  project: event.target.value,
+                                },
+                              }))
+                            }
+                            placeholder="Project folder (e.g. RAG Survey)"
+                            className="w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-slate-200 outline-none"
+                          />
+                          <input
+                            value={draft.customTags}
+                            onChange={(event) =>
+                              setFavoriteMetaDrafts((current) => ({
+                                ...current,
+                                [record.id]: {
+                                  ...(current[record.id] ?? { project: "", customTags: "" }),
+                                  customTags: event.target.value,
+                                },
+                              }))
+                            }
+                            placeholder="Tags (comma separated)"
+                            className="w-full rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-slate-200 outline-none"
+                          />
+                        </div>
+
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          {paper ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => void copyToClipboard(createBibTeXEntry(paper))}
+                                className="rounded-full border border-white/10 bg-black/30 px-3 py-1 text-[10px] uppercase tracking-[0.2em] text-slate-200"
+                              >
+                                Copy BibTeX
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void copyToClipboard(formatApaCitation(paper))}
+                                className="rounded-full border border-white/10 bg-black/30 px-3 py-1 text-[10px] uppercase tracking-[0.2em] text-slate-200"
+                              >
+                                Copy APA
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => exportPaperNotes(record)}
+                                className="rounded-full border border-white/10 bg-black/30 px-3 py-1 text-[10px] uppercase tracking-[0.2em] text-slate-200"
+                              >
+                                Export notes md
+                              </button>
+                            </>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const paperId = typeof record.metadata?.paperId === "string" ? record.metadata.paperId : "";
+                              if (!paperId) return;
+                              void saveFavoriteMetadata(record.id, paperId);
+                            }}
+                            className="rounded-full border border-cyan-500/30 bg-cyan-500/15 px-3 py-1 text-[10px] uppercase tracking-[0.2em] text-cyan-100"
+                          >
+                            Save tags/project
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }) : (
                     <div className="rounded-2xl border border-dashed border-white/5 bg-[#121212] p-8 text-center text-slate-400">Star a result to keep it here.</div>
                   )}
                 </div>
               </div>
 
-              <div className="rounded-2xl border border-white/5 bg-[#121212] p-5">
+              <div className="dashboard-card p-5">
                 <p className="text-xs uppercase tracking-[0.3em] text-slate-500">Saved notes</p>
                 <div className="mt-3 max-h-[22vh] space-y-3 overflow-auto pr-1">
                   {memorySnapshot.notes.length > 0 ? memorySnapshot.notes.map((record) => (
@@ -1313,13 +1951,13 @@ export function PaperSearchDashboard() {
                 </div>
               </div>
 
-              <div className="rounded-2xl border border-white/5 bg-[#121212] p-5">
+              <div className="dashboard-card p-5">
                 <p className="text-xs uppercase tracking-[0.3em] text-slate-500">Write a note</p>
                 <div className="mt-4 space-y-3">
-                  <input value={noteTitle} onChange={(event) => setNoteTitle(event.target.value)} className="w-full rounded-[18px] border border-white/10 bg-white/5 px-4 py-3 text-white outline-none placeholder:text-slate-500" placeholder="Note title" />
-                  <textarea value={noteContent} onChange={(event) => setNoteContent(event.target.value)} className="min-h-30 w-full rounded-[18px] border border-white/10 bg-white/5 px-4 py-3 text-white outline-none placeholder:text-slate-500" placeholder="What do you want to remember?" />
-                  <input value={noteTags} onChange={(event) => setNoteTags(event.target.value)} className="w-full rounded-[18px] border border-white/10 bg-white/5 px-4 py-3 text-white outline-none placeholder:text-slate-500" placeholder="Tags, separated by commas" />
-                  <button type="button" onClick={() => void saveNote()} disabled={memoryBusy} className="rounded-[18px] border border-white/10 bg-[#2d2d2d] px-4 py-3 text-sm font-semibold text-white transition hover:bg-[#3d3d3d] disabled:opacity-70">
+                  <input value={noteTitle} onChange={(event) => setNoteTitle(event.target.value)} className="dashboard-composer w-full rounded-[18px] px-4 py-3 text-white outline-none placeholder:text-slate-500" placeholder="Note title" />
+                  <textarea value={noteContent} onChange={(event) => setNoteContent(event.target.value)} className="dashboard-composer min-h-30 w-full rounded-[18px] px-4 py-3 text-white outline-none placeholder:text-slate-500" placeholder="What do you want to remember?" />
+                  <input value={noteTags} onChange={(event) => setNoteTags(event.target.value)} className="dashboard-composer w-full rounded-[18px] px-4 py-3 text-white outline-none placeholder:text-slate-500" placeholder="Tags, separated by commas" />
+                  <button type="button" onClick={() => void saveNote()} disabled={memoryBusy} className="dashboard-action dashboard-action--primary rounded-[18px] px-4 py-3 text-sm font-semibold transition disabled:opacity-70">
                     {memoryBusy ? "Saving..." : "Save note"}
                   </button>
                 </div>
@@ -1449,7 +2087,7 @@ export function PaperSearchDashboard() {
           ) :
             (
               <section className="grid flex-1 min-h-0 gap-4">
-                <div className="flex flex-col gap-4 overflow-auto rounded-4xl border border-white/5 bg-[#1c1c1c] p-6">
+                <div className="dashboard-panel flex flex-col gap-4 overflow-auto p-6">
                   <div>
                     <p className="text-xs uppercase tracking-[0.32em] text-slate-500">Providers</p>
                     <h2 className="mt-2 text-2xl font-semibold text-white">Choose the model backend</h2>
@@ -1463,7 +2101,7 @@ export function PaperSearchDashboard() {
                           key={option.value}
                           type="button"
                           onClick={() => setResearchSettings((current) => ({ ...current, provider: option.value }))}
-                          className={`w-full rounded-3xl border px-4 py-4 text-left transition ${active ? "border-white/10 bg-[#2d2d2d]" : "border-white/10 bg-white/4 hover:bg-white/8"}`}
+                          className={`dashboard-action w-full rounded-3xl px-4 py-4 text-left transition ${active ? "border-white/10 bg-[#2d2d2d]" : "border-white/10 bg-white/4 hover:bg-white/8"}`}
                         >
                           <div className="flex items-center justify-between gap-3">
                             <span className="font-semibold text-white">{option.label}</span>
@@ -1477,7 +2115,7 @@ export function PaperSearchDashboard() {
                     })}
                   </div>
 
-                  <div className="space-y-3 rounded-[28px] border border-white/10 bg-[#121212] p-5">
+                  <div className="dashboard-card space-y-3 rounded-[28px] p-5">
                     <div className="flex items-center justify-between gap-3">
                       <div>
                         <p className="text-xs uppercase tracking-[0.3em] text-slate-500">Local-first mode</p>
@@ -1513,7 +2151,7 @@ export function PaperSearchDashboard() {
                         <button
                           type="button"
                           onClick={() => setResearchSettings((current) => ({ ...current, ollamaModel: recommendedLocalBrain.model }))}
-                          className="rounded-full border border-emerald-400/20 bg-emerald-400/15 px-3 py-2 text-xs font-medium text-emerald-100"
+                          className="dashboard-action rounded-full border-emerald-400/20 bg-emerald-400/15 px-3 py-2 text-xs font-medium text-emerald-100"
                         >
                           Use recommended
                         </button>
@@ -1521,7 +2159,7 @@ export function PaperSearchDashboard() {
                           href={recommendedLocalBrain.url}
                           target="_blank"
                           rel="noreferrer"
-                          className="rounded-full border border-white/10 bg-white/5 px-3 py-2 text-xs text-slate-200"
+                          className="dashboard-action rounded-full px-3 py-2 text-xs text-slate-200"
                         >
                           Open download page
                         </a>
@@ -1541,7 +2179,7 @@ export function PaperSearchDashboard() {
                               key={option.model}
                               type="button"
                               onClick={() => setResearchSettings((current) => ({ ...current, ollamaModel: option.model }))}
-                              className={`w-full rounded-3xl border p-4 text-left transition ${active
+                              className={`dashboard-action w-full rounded-3xl p-4 text-left transition ${active
                                 ? "border-emerald-400/30 bg-emerald-500/10"
                                 : "border-white/10 bg-white/5 hover:bg-white/8"
                                 }`}
@@ -1571,7 +2209,7 @@ export function PaperSearchDashboard() {
                                   target="_blank"
                                   rel="noreferrer"
                                   onClick={(event) => event.stopPropagation()}
-                                  className="rounded-full border border-white/10 bg-slate-900 px-3 py-1 text-xs text-slate-200"
+                                  className="dashboard-action rounded-full px-3 py-1 text-xs text-slate-200"
                                 >
                                   Download page
                                 </a>
@@ -1585,9 +2223,19 @@ export function PaperSearchDashboard() {
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="space-y-2 text-sm text-slate-300">
                         <span>OpenRouter API key</span>
-                        <div className="rounded-[18px] border border-white/10 bg-white/5 px-4 py-3 text-sm text-slate-300">
-                          Hosted summaries read `OPENROUTER_API_KEY` from your environment.
-                        </div>
+                        <input
+                          value={openrouterKeyDraft}
+                          onChange={(event) => setOpenrouterKeyDraft(event.target.value)}
+                          placeholder="Optional: paste key to test connectivity"
+                          className="w-full rounded-[18px] border border-white/10 bg-white/5 px-4 py-3 text-white outline-none placeholder:text-slate-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void runProviderTest("openrouter")}
+                          className="dashboard-action rounded-full px-3 py-1 text-[10px] uppercase tracking-[0.2em] text-slate-200"
+                        >
+                          Test connection
+                        </button>
                       </label>
                       <label className="space-y-2 text-sm text-slate-300">
                         <span>OpenRouter model</span>
@@ -1606,6 +2254,13 @@ export function PaperSearchDashboard() {
                           placeholder="http://127.0.0.1:11434"
                           className="w-full rounded-[18px] border border-white/10 bg-white/5 px-4 py-3 text-white outline-none placeholder:text-slate-500"
                         />
+                        <button
+                          type="button"
+                          onClick={() => void runProviderTest("ollama")}
+                          className="dashboard-action rounded-full px-3 py-1 text-[10px] uppercase tracking-[0.2em] text-slate-200"
+                        >
+                          Test connection
+                        </button>
                       </label>
                       <label className="space-y-2 text-sm text-slate-300">
                         <span>Ollama model</span>
@@ -1617,6 +2272,17 @@ export function PaperSearchDashboard() {
                         />
                       </label>
                     </div>
+
+                    {providerTest.state !== "idle" ? (
+                      <div className={`rounded-2xl border px-4 py-3 text-sm ${providerTest.state === "ok"
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-100"
+                        : providerTest.state === "testing"
+                          ? "border-cyan-500/30 bg-cyan-500/10 text-cyan-100"
+                          : "border-rose-500/30 bg-rose-500/10 text-rose-100"
+                        }`}>
+                        {providerTest.message}
+                      </div>
+                    ) : null}
                   </div>
 
                   <div className="rounded-[28px] border border-white/10 bg-[#121212] p-5 text-sm leading-7 text-slate-300">
@@ -1637,14 +2303,18 @@ export function PaperSearchDashboard() {
           </div>
         ) : null}
 
-        {selectedPaper ? (
-          <PaperModal
-            paper={selectedPaper}
-            onClose={() => setSelectedPaper(null)}
-            onToggleFavorite={toggleFavorite}
-          />
-        ) : null}
       </main>
+      {selectedPaper && typeof document !== "undefined"
+        ? createPortal(
+            <PaperModal
+              paper={selectedPaper}
+              summary={summaryText}
+              onClose={() => setSelectedPaper(null)}
+              onToggleFavorite={toggleFavorite}
+            />,
+            document.body
+          )
+        : null}
     </div>
   );
 }
