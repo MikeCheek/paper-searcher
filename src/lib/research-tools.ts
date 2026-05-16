@@ -7,8 +7,41 @@ import type {
   SearchIntent
 } from '@/lib/paper-types'
 
+const citationCache = new Map<string, number | undefined>()
+
 function clamp (value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
+}
+
+function normalizeText (value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+}
+
+function canonicalPaperKey (
+  paper: Pick<PaperResult, 'title' | 'doi' | 'arxivId'>
+): string {
+  return (
+    paper.doi?.trim().toLowerCase() ||
+    paper.arxivId?.trim().toLowerCase() ||
+    normalizeText(paper.title)
+  )
+}
+
+function canonicalLeadKey (lead: ResearchLead): string {
+  const metadata = lead.metadata ?? {}
+  const urlKey = lead.url.trim().toLowerCase()
+  const doiKey =
+    typeof metadata.doi === 'string' ? metadata.doi.trim().toLowerCase() : ''
+  const arxivKey =
+    typeof metadata.arxivId === 'string'
+      ? metadata.arxivId.trim().toLowerCase()
+      : ''
+  const titleKey = normalizeText(lead.title)
+
+  return doiKey || arxivKey || titleKey || urlKey
 }
 
 function formatAgeLabel (ageDays?: number): string | null {
@@ -37,7 +70,7 @@ function dedupeLeads (leads: ResearchLead[]): ResearchLead[] {
   const seen = new Set<string>()
 
   return leads.filter(lead => {
-    const key = `${lead.kind}:${lead.url}`.toLowerCase()
+    const key = `${lead.kind}:${canonicalLeadKey(lead)}`
 
     if (seen.has(key)) {
       return false
@@ -75,7 +108,13 @@ function paperToLead (paper: PaperResult): ResearchLead {
       paper.abstract.slice(0, 180),
       codeNote,
       datasetNote,
-      auditNote
+      auditNote,
+      typeof paper.citationCount === 'number'
+        ? `Citation count: ${paper.citationCount}.`
+        : null,
+      paper.source === 'arxiv' && paper.arxivId
+        ? `ArXiv ID: ${paper.arxivId}.`
+        : null
     ].join(' '),
     score: paper.relevance,
     metadata: {
@@ -83,9 +122,85 @@ function paperToLead (paper: PaperResult): ResearchLead {
       codeUrl: paper.codeUrl,
       datasetUrl: paper.datasetUrl,
       repoName: paper.codeAudit?.repoName,
-      repoAgeDays: paper.codeAudit?.ageDays
+      repoAgeDays: paper.codeAudit?.ageDays,
+      citationCount: paper.citationCount,
+      citationSource: paper.citationSource,
+      arxivId: paper.arxivId,
+      doi: paper.doi
     }
   }
+}
+
+async function fetchCitationCount (
+  paper: Pick<PaperResult, 'title' | 'doi' | 'arxivId'>
+): Promise<number | undefined> {
+  const key = canonicalPaperKey(paper)
+
+  if (!key) {
+    return undefined
+  }
+
+  if (citationCache.has(key)) {
+    return citationCache.get(key)
+  }
+
+  const query = paper.doi ?? paper.arxivId ?? paper.title
+
+  try {
+    const response = await fetch(
+      `https://api.semanticscholar.org/graph/v1/paper/search?query=${encodeURIComponent(
+        query
+      )}&limit=1&fields=citationCount,title,year,externalIds,url`,
+      {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'ai-research-assistant/0.1'
+        }
+      }
+    )
+
+    if (!response.ok) {
+      citationCache.set(key, undefined)
+      return undefined
+    }
+
+    const payload = (await response.json()) as {
+      data?: Array<{ citationCount?: number }>
+    }
+
+    const citationCount = payload.data?.[0]?.citationCount
+    citationCache.set(key, citationCount)
+    return citationCount
+  } catch {
+    citationCache.set(key, undefined)
+    return undefined
+  }
+}
+
+export async function enrichPaperCitationCounts (
+  papers: PaperResult[]
+): Promise<PaperResult[]> {
+  return Promise.all(
+    papers.map(async paper => {
+      if (typeof paper.citationCount === 'number') {
+        return paper
+      }
+
+      const citationCount = await fetchCitationCount({
+        title: paper.title,
+        doi: paper.doi,
+        arxivId: paper.arxivId
+      })
+
+      return typeof citationCount === 'number'
+        ? {
+            ...paper,
+            citationCount,
+            citationSource: 'semantic_scholar'
+          }
+        : paper
+    })
+  )
 }
 
 function repositoryLeadFromResult (item: {
@@ -268,7 +383,10 @@ export async function searchInternetResearch (
     npmPromise
   ])
 
-  const paperLeads = paperResults.results.map(paperToLead)
+  const citedPaperResults = await enrichPaperCitationCounts(
+    paperResults.results
+  )
+  const paperLeads = citedPaperResults.map(paperToLead)
   const intentLead: ResearchLead | null =
     intent.focusTerms.length > 0
       ? {

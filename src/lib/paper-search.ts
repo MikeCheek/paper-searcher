@@ -1,4 +1,5 @@
 import type {
+  ArxivSource,
   CodeAudit,
   PackageAudit,
   PaperResult,
@@ -143,12 +144,59 @@ function tokenize (value: string): string[] {
     .filter(token => token.length > 2 && !STOP_WORDS.has(token))
 }
 
+function decodeXmlEntities (value: string): string {
+  return value
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+}
+
+function extractFirstMatch (
+  value: string,
+  pattern: RegExp
+): string | undefined {
+  const match = value.match(pattern)
+  return match?.[1]?.trim()
+}
+
+function extractAllMatches (
+  value: string,
+  pattern: RegExp
+): string[] {
+  return Array.from(value.matchAll(pattern))
+    .map(match => match[1]?.trim())
+    .filter((entry): entry is string => Boolean(entry))
+}
+
+function normalizePaperKey (paper: Pick<PaperResult, 'doi' | 'title' | 'arxivId'>): string {
+  return (
+    paper.doi?.trim().toLowerCase() ||
+    paper.arxivId?.trim().toLowerCase() ||
+    normalizeText(paper.title).replace(/\s+/g, ' ').trim()
+  )
+}
+
+function formatCitationCount (value?: number): string | null {
+  if (typeof value !== 'number' || Number.isNaN(value)) {
+    return null
+  }
+
+  if (value >= 1000) {
+    return `${Math.round(value / 100) / 10}k citations`
+  }
+
+  return `${value} citations`
+}
+
 function scorePaper (
   paper: SeedPaper | PaperResult,
   query: string
 ): { relevance: number; reasons: string[] } {
   const normalizedQuery = normalizeText(query)
   const queryTokens = tokenize(query)
+  const normalizedPhrase = normalizedQuery.replace(/\s+/g, ' ').trim()
   const haystack = normalizeText(
     [
       paper.title,
@@ -161,6 +209,11 @@ function scorePaper (
   const title = normalizeText(paper.title)
   const reasons: string[] = []
   let score = 0
+
+  if (normalizedPhrase && title.includes(normalizedPhrase)) {
+    score += 24
+    reasons.push('title phrase match')
+  }
 
   queryTokens.forEach(token => {
     if (title.includes(token)) {
@@ -175,6 +228,12 @@ function scorePaper (
       }
     }
   })
+
+  const overlapCount = queryTokens.filter(token => haystack.includes(token)).length
+  if (overlapCount > 1) {
+    score += overlapCount * 4
+    reasons.push(`topic overlap: ${overlapCount}`)
+  }
 
   if (normalizedQuery.includes('code') && paper.codeUrl) {
     score += 8
@@ -192,6 +251,14 @@ function scorePaper (
   ) {
     score += Math.max(0, 12 - Math.max(0, 2026 - paper.year))
     reasons.push(`recentness: ${paper.year}`)
+  }
+
+  if (paper.citationCount && paper.citationCount > 0) {
+    score += Math.min(12, Math.log10(paper.citationCount + 1) * 4)
+    const label = formatCitationCount(paper.citationCount)
+    if (label) {
+      reasons.push(label)
+    }
   }
 
   if (score === 0) {
@@ -247,6 +314,7 @@ interface OpenAlexWork {
   doi?: string
   title?: string
   publication_year?: number
+  cited_by_count?: number
   authorships?: Array<{
     author?: {
       display_name?: string
@@ -319,6 +387,9 @@ function normalizeOpenAlexWork (
       .filter(Boolean)
       .slice(0, 5),
     source: 'openalex',
+    citationCount: work.cited_by_count,
+    citationSource:
+      typeof work.cited_by_count === 'number' ? 'openalex' : undefined,
     relevance: 1,
     reasons: ['OpenAlex match']
   }
@@ -364,6 +435,147 @@ export async function searchOpenAlex (
     const payload = (await response.json()) as { results?: OpenAlexWork[] }
     return (payload.results ?? [])
       .map(work => normalizeOpenAlexWork(work, query))
+      .filter((paper): paper is PaperResult => Boolean(paper))
+      .sort((left, right) => right.relevance - left.relevance)
+      .slice(0, 6)
+  } catch {
+    return []
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+function parseArxivId (value?: string): string | undefined {
+  if (!value) {
+    return undefined
+  }
+
+  const candidate = value.split('/').pop() ?? value
+  return candidate.replace(/v\d+$/u, '')
+}
+
+function normalizeArxivSource (
+  source: ArxivSource,
+  query: string
+): PaperResult | null {
+  const title = source.title.trim()
+
+  if (!title) {
+    return null
+  }
+
+  const paper: PaperResult = {
+    id: source.arxivId || source.id || title,
+    title,
+    authors: source.authors.slice(0, 10),
+    year: source.publishedAt ? new Date(source.publishedAt).getFullYear() : new Date().getFullYear(),
+    venue: source.primaryCategory ? `arXiv ${source.primaryCategory}` : 'arXiv',
+    abstract: source.abstract || `ArXiv paper matched for ${title}.`,
+    url: source.url || `https://arxiv.org/abs/${source.arxivId}`,
+    doi: source.doi,
+    tags: Array.from(
+      new Set([...(source.categories ?? []), source.primaryCategory].filter((value): value is string => Boolean(value)))
+    ).slice(0, 6),
+    source: 'arxiv',
+    arxivId: source.arxivId,
+    relevance: 1,
+    reasons: ['ArXiv match']
+  }
+
+  if (source.pdfUrl) {
+    paper.codeUrl = source.pdfUrl
+  }
+
+  const scored = scorePaper(paper, query)
+
+  return {
+    ...paper,
+    relevance: scored.relevance,
+    reasons: scored.reasons.length > 0 ? scored.reasons : ['ArXiv match']
+  }
+}
+
+function parseArxivFeed (xml: string): ArxivSource[] {
+  return Array.from(xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g))
+    .map(match => {
+      const entryXml = match[1]
+      const id = extractFirstMatch(entryXml, /<id>([\s\S]*?)<\/id>/)
+      const title = decodeXmlEntities(
+        extractFirstMatch(entryXml, /<title>([\s\S]*?)<\/title>/) ?? ''
+      )
+
+      if (!id || !title) {
+        return null
+      }
+
+      const authors = extractAllMatches(
+        entryXml,
+        /<author>\s*<name>([\s\S]*?)<\/name>\s*<\/author>/g
+      ).map(author => decodeXmlEntities(author))
+      const categories = Array.from(
+        new Set([
+          ...extractAllMatches(entryXml, /<category[^>]*term="([^"]+)"/g),
+          extractFirstMatch(entryXml, /<arxiv:primary_category[^>]*term="([^"]+)"/)
+        ].filter((value): value is string => Boolean(value)))
+      )
+
+      return {
+        id,
+        arxivId: parseArxivId(id) ?? id,
+        title,
+        authors,
+        abstract: decodeXmlEntities(
+          extractFirstMatch(entryXml, /<summary>([\s\S]*?)<\/summary>/) ?? ''
+        ),
+        url: id,
+        pdfUrl:
+          extractFirstMatch(entryXml, /<link[^>]*title="pdf"[^>]*href="([^"]+)"/) ??
+          extractFirstMatch(entryXml, /<link[^>]*type="application\/pdf"[^>]*href="([^"]+)"/),
+        doi: extractFirstMatch(entryXml, /<arxiv:doi>([\s\S]*?)<\/arxiv:doi>/),
+        publishedAt: extractFirstMatch(entryXml, /<published>([\s\S]*?)<\/published>/),
+        updatedAt: extractFirstMatch(entryXml, /<updated>([\s\S]*?)<\/updated>/),
+        primaryCategory:
+          extractFirstMatch(entryXml, /<arxiv:primary_category[^>]*term="([^"]+)"/) ??
+          categories[0],
+        categories,
+        comment: extractFirstMatch(entryXml, /<arxiv:comment>([\s\S]*?)<\/arxiv:comment>/)
+      } satisfies ArxivSource
+    })
+    .filter((entry): entry is ArxivSource => Boolean(entry))
+}
+
+export async function searchArXiv (
+  query: string,
+  enabled = false
+): Promise<PaperResult[]> {
+  if (!enabled) {
+    return []
+  }
+
+  const abortController = new AbortController()
+  const timeout = setTimeout(() => abortController.abort(), 5500)
+
+  try {
+    const response = await fetch(
+      `https://export.arxiv.org/api/query?search_query=${encodeURIComponent(
+        `all:${query}`
+      )}&start=0&max_results=8&sortBy=relevance&sortOrder=descending`,
+      {
+        headers: {
+          Accept: 'application/atom+xml',
+          'User-Agent': 'ai-research-assistant/0.1'
+        },
+        signal: abortController.signal
+      }
+    )
+
+    if (!response.ok) {
+      return []
+    }
+
+    const payload = await response.text()
+    return parseArxivFeed(payload)
+      .map(entry => normalizeArxivSource(entry, query))
       .filter((paper): paper is PaperResult => Boolean(paper))
       .sort((left, right) => right.relevance - left.relevance)
       .slice(0, 6)
@@ -569,7 +781,7 @@ export function uniqueByKey (papers: PaperResult[]): PaperResult[] {
   const seen = new Set<string>()
 
   return papers.filter(paper => {
-    const key = paper.doi?.toLowerCase() ?? paper.title.toLowerCase()
+    const key = normalizePaperKey(paper)
 
     if (seen.has(key)) {
       return false
@@ -594,6 +806,10 @@ export function buildAssistantSummary (
   const codeNote = top.codeUrl
     ? 'Code is linked for the leading candidate.'
     : 'No code link surfaced for the lead candidate.'
+  const citationNote =
+    typeof top.citationCount === 'number'
+      ? `Citation count: ${formatCitationCount(top.citationCount) ?? top.citationCount}.`
+      : ''
   const datasetNote = intent.wantsDataset
     ? results.some(paper => Boolean(paper.datasetUrl))
       ? 'Dataset links were found in the shortlist.'
@@ -611,6 +827,7 @@ export function buildAssistantSummary (
         }.`
       : `The results are close thematic matches rather than an exact hit.`,
     codeNote,
+    citationNote,
     datasetNote
   ]
     .filter(Boolean)
@@ -631,12 +848,13 @@ function createSummaryPrompt (
     ]
       .filter(Boolean)
       .join(', ')
+    const citationLabel = formatCitationCount(paper.citationCount)
 
     return `${index + 1}. ${paper.title} (${
       paper.year
     }) by ${authorsLabel}${suffix}. ${
       links || 'no code or dataset link surfaced'
-    }. Relevance: ${paper.relevance}.`
+    }. Relevance: ${paper.relevance}.${citationLabel ? ` ${citationLabel}.` : ''}`
   })
 
   return [
@@ -754,18 +972,34 @@ export async function searchPapers (
   sources: string[]
   fallbackUsed: boolean
 }> {
-  const openAlexResults = await searchOpenAlex(
-    query,
-    options.useOnlineSources ?? true
-  )
+  const useOnlineSources = options.useOnlineSources ?? true
+  const [arxivResults, openAlexResults] = useOnlineSources
+    ? await Promise.all([
+        searchArXiv(query, true),
+        searchOpenAlex(query, true)
+      ])
+    : [[], []]
 
-  const merged = openAlexResults
-    .sort((left, right) => right.relevance - left.relevance)
+  const merged = uniqueByKey([...arxivResults, ...openAlexResults])
+    .sort((left, right) => {
+      if (right.relevance !== left.relevance) {
+        return right.relevance - left.relevance
+      }
+
+      const rightCitations = right.citationCount ?? -1
+      const leftCitations = left.citationCount ?? -1
+
+      if (rightCitations !== leftCitations) {
+        return rightCitations - leftCitations
+      }
+
+      return right.year - left.year
+    })
     .slice(0, 6)
 
   const audited = await Promise.all(
     merged.map(async paper => {
-      if (!paper.codeUrl || paper.source !== 'seed') {
+      if (!paper.codeUrl || !paper.codeUrl.includes('github.com')) {
         return paper
       }
 
@@ -775,7 +1009,8 @@ export async function searchPapers (
 
   return {
     results: audited,
-    sources: ['OpenAlex', 'GitHub repo audit', 'npm registry'],
-    fallbackUsed: openAlexResults.length === 0
+    sources: ['ArXiv', 'OpenAlex', 'GitHub repo audit', 'npm registry'],
+    fallbackUsed:
+      useOnlineSources && arxivResults.length === 0 && openAlexResults.length === 0
   }
 }

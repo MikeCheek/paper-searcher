@@ -1,6 +1,59 @@
 export type SearchProvider = 'local' | 'openrouter' | 'ollama'
 
-export type PaperSource = 'seed' | 'openalex'
+export type PaperSource = 'seed' | 'openalex' | 'arxiv'
+
+export type CitationStyle = 'bibtex' | 'apa' | 'mla' | 'chicago'
+
+export interface CitationReference {
+  style: CitationStyle
+  citation: string
+  key?: string
+}
+
+export interface BibTeXCitation {
+  key: string
+  entry: string
+}
+
+export interface ArxivSource {
+  id: string
+  arxivId: string
+  title: string
+  authors: string[]
+  abstract: string
+  url: string
+  pdfUrl?: string
+  doi?: string
+  publishedAt?: string
+  updatedAt?: string
+  primaryCategory?: string
+  categories: string[]
+  comment?: string
+}
+
+export type ConversationRole = 'system' | 'user' | 'assistant' | 'tool'
+
+export interface ConversationMessage {
+  id: string
+  conversationId: string
+  role: ConversationRole
+  content: string
+  createdAt: string
+  citations?: CitationReference[]
+  metadata?: Record<string, unknown>
+}
+
+export interface ConversationThread {
+  id: string
+  title: string
+  createdAt: string
+  updatedAt: string
+  messages: ConversationMessage[]
+}
+
+export interface ConversationHistorySnapshot {
+  conversations: ConversationThread[]
+}
 
 export type ResearchToolName =
   | 'openalex_knowledge'
@@ -35,6 +88,7 @@ export interface ResearchSettings {
 export interface SearchRequestPayload {
   query: string
   provider: SearchProvider
+  conversationId?: string
   settings: ResearchSettings
 }
 
@@ -90,6 +144,9 @@ export interface PaperResult {
   source: PaperSource
   relevance: number
   reasons: string[]
+  citationCount?: number
+  citationSource?: 'openalex' | 'semantic_scholar'
+  arxivId?: string
   codeAudit?: CodeAudit
 }
 
@@ -106,6 +163,7 @@ export interface SearchResponse {
   provider: SearchProvider
   rewrittenQuery: string
   intent: SearchIntent
+  conversationId?: string
   summary: string
   results: PaperResult[]
   leads: ResearchLead[]
@@ -132,6 +190,7 @@ export interface ResearchStreamEvent {
   provider?: SearchProvider
   intent?: SearchIntent
   rewrittenQuery?: string
+  conversationId?: string
   results?: PaperResult[]
   leads?: ResearchLead[]
   sources?: string[]
@@ -158,6 +217,7 @@ export interface MemoryRecord {
     resultCount?: number
     notes?: string[]
     paper?: PaperResult
+    [key: string]: unknown
   }
 }
 
@@ -165,6 +225,7 @@ export interface MemorySnapshot {
   recentSearches: MemoryRecord[]
   starredPapers: MemoryRecord[]
   notes: MemoryRecord[]
+  conversations: ConversationThread[]
 }
 
 export interface MemorySearchMatch extends MemoryRecord {

@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, BookSearch, BrainCircuit, Cpu, DatabaseSearch, FileSearch, Globe, LayoutGrid, Settings2, Sparkles } from 'lucide-react';
 import type {
   AppScreen,
+  ConversationMessage,
+  ConversationThread,
   MemoryRecord,
   MemorySearchMatch,
   MemorySnapshot,
@@ -193,6 +195,93 @@ function getPackageStalenessLabel(status: string, ageDays?: number): string {
   return `${status} · ${ageLabel}`;
 }
 
+function getPaperSourceBadge(paper: PaperResult): string | null {
+  if (paper.source === "arxiv" || paper.arxivId) {
+    return "arXiv";
+  }
+
+  if (paper.source === "openalex") {
+    return "OpenAlex";
+  }
+
+  return null;
+}
+
+function getCitationLabel(paper: PaperResult): string | null {
+  if (typeof paper.citationCount !== "number") {
+    return null;
+  }
+
+  return paper.citationCount >= 1000
+    ? `${(paper.citationCount / 1000).toFixed(1)}k citations`
+    : `${paper.citationCount} citations`;
+}
+
+function slugify(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+}
+
+function createBibTeXEntry(paper: PaperResult): string {
+  const firstAuthor = paper.authors[0]?.split(/\s+/).slice(-1)[0] ?? "paper";
+  const key = slugify(`${firstAuthor}${paper.year}${paper.title}`) || `paper-${paper.id}`;
+  const authors = paper.authors.length > 0 ? paper.authors.join(" and ") : "Unknown";
+  const fields = [
+    `author = {${authors}}`,
+    `title = {${paper.title}}`,
+    `year = {${paper.year}}`,
+    paper.venue ? `journal = {${paper.venue}}` : null,
+    paper.doi ? `doi = {${paper.doi}}` : null,
+    paper.arxivId ? `archivePrefix = {arXiv}` : null,
+    paper.arxivId ? `eprint = {${paper.arxivId}}` : null,
+    `url = {${paper.url}}`,
+  ].filter(Boolean);
+
+  return `@article{${key},\n  ${fields.join(",\n  ")}\n}`;
+}
+
+function exportBibTeX(papers: PaperResult[]): void {
+  if (papers.length === 0 || typeof window === "undefined") {
+    return;
+  }
+
+  const content = papers.map((paper) => createBibTeXEntry(paper)).join("\n\n");
+  const blob = new Blob([content], { type: "application/x-bibtex;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `research-results-${new Date().toISOString().slice(0, 10)}.bib`;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
+function ConversationPanel({ thread }: { thread: ConversationThread | null }) {
+  if (!thread || thread.messages.length === 0) {
+    return (
+      <div className="rounded-2xl border border-dashed border-white/6 bg-[#121212] p-4 text-sm text-slate-400">
+        Conversation history will appear here after the first search.
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      {thread.messages.slice(-8).map((message: ConversationMessage) => (
+        <div key={message.id} className={`rounded-2xl border p-4 text-sm leading-6 ${message.role === "user" ? "border-cyan-500/20 bg-cyan-500/10 text-cyan-50" : "border-white/6 bg-[#121212] text-slate-300"}`}>
+          <div className="mb-2 flex items-center justify-between gap-3 text-[10px] uppercase tracking-[0.28em] text-slate-500">
+            <span>{message.role}</span>
+            <span>{formatDate(message.createdAt)}</span>
+          </div>
+          <p>{message.content}</p>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function MemoryCard({
   record,
   onClick,
@@ -222,7 +311,7 @@ function MemoryCard({
         ))}
       </div>
       {"score" in record ? (
-        <p className="mt-3 text-xs uppercase tracking-[0.28em] text-cyan-200">Similarity {(record.score * 100).toFixed(0)}%</p>
+        <p className="mt-3 text-xs uppercase tracking-[0.28em] text-cyan-200">Similarity {(record.score * 100).toFixed(2)}%</p>
       ) : null}
     </button>
   );
@@ -243,11 +332,23 @@ function PaperCard({
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
             <h4 className="truncate font-semibold text-white">{paper.title}</h4>
-            <div className="mt-1 text-sm text-slate-400">
-              {paper.year} · {getPaperTechnology(paper)}
+            <div className="mt-1 flex flex-wrap items-center gap-2 text-sm text-slate-400">
+              <span>{paper.year}</span>
+              <span>·</span>
+              <span>{getPaperTechnology(paper)}</span>
+              {getPaperSourceBadge(paper) ? (
+                <span className="rounded-full border border-cyan-500/20 bg-cyan-500/10 px-2 py-0.5 text-[10px] uppercase tracking-[0.24em] text-cyan-100">
+                  {getPaperSourceBadge(paper)}
+                </span>
+              ) : null}
+              {getCitationLabel(paper) ? (
+                <span className="rounded-full border border-white/6 bg-white/5 px-2 py-0.5 text-[10px] uppercase tracking-[0.24em] text-slate-300">
+                  {getCitationLabel(paper)}
+                </span>
+              ) : null}
             </div>
           </div>
-          <div className="text-sm text-slate-400">{paper.relevance}%</div>
+          <div className="text-sm text-slate-400">{paper.relevance.toFixed(2)}%</div>
         </div>
       </button>
       <div className="mt-3 flex flex-wrap gap-2">
@@ -301,7 +402,23 @@ function PaperModal({
           <div>
             <p className="text-[10px] uppercase tracking-[0.28em] text-slate-500">Paper details</p>
             <h3 className="mt-2 text-2xl font-semibold text-white">{paper.title}</h3>
-            <p className="mt-2 text-sm text-slate-400">{paper.year} · {paper.venue} · {getPaperTechnology(paper)}</p>
+            <p className="mt-2 flex flex-wrap items-center gap-2 text-sm text-slate-400">
+              <span>{paper.year}</span>
+              <span>·</span>
+              <span>{paper.venue}</span>
+              <span>·</span>
+              <span>{getPaperTechnology(paper)}</span>
+              {getPaperSourceBadge(paper) ? (
+                <span className="rounded-full border border-cyan-500/20 bg-cyan-500/10 px-2 py-0.5 text-[10px] uppercase tracking-[0.24em] text-cyan-100">
+                  {getPaperSourceBadge(paper)}
+                </span>
+              ) : null}
+              {getCitationLabel(paper) ? (
+                <span className="rounded-full border border-white/6 bg-white/5 px-2 py-0.5 text-[10px] uppercase tracking-[0.24em] text-slate-300">
+                  {getCitationLabel(paper)}
+                </span>
+              ) : null}
+            </p>
           </div>
           <button type="button" onClick={onClose} className="rounded-full border border-white/10 bg-white/5 px-3 py-2 text-sm text-slate-200 hover:bg-white/10">
             Close
@@ -322,7 +439,7 @@ function PaperModal({
               <div className="mt-3 space-y-2">
                 <p><span className="text-slate-500">Authors:</span> {paper.authors.join(", ")}</p>
                 <p><span className="text-slate-500">Source:</span> {paper.source}</p>
-                <p><span className="text-slate-500">Relevance:</span> {paper.relevance}%</p>
+                <p><span className="text-slate-500">Relevance:</span> {paper.relevance.toFixed(2)}%</p>
                 <p><span className="text-slate-500">Technology:</span> {getPaperTechnology(paper)}</p>
                 {paper.doi ? <p><span className="text-slate-500">DOI:</span> {paper.doi}</p> : null}
               </div>
@@ -396,6 +513,9 @@ function PaperModal({
                     Open dataset
                   </a>
                 ) : null}
+                <button type="button" onClick={() => exportBibTeX([paper])} className="rounded-full border border-white/10 bg-slate-900 px-3 py-1.5 text-xs text-slate-200">
+                  BibTeX
+                </button>
                 <button type="button" onClick={() => onToggleFavorite(paper)} className="rounded-full border border-white/10 bg-slate-900 px-3 py-1.5 text-xs text-slate-200">
                   Star
                 </button>
@@ -454,6 +574,7 @@ function LeadCard({ lead }: { lead: ResearchLead }) {
 
 export function PaperSearchDashboard() {
   const [screen, setScreen] = useState<AppScreen>("search");
+  const [searchMode, setSearchMode] = useState<"search" | "chat">("search");
   const [query, setQuery] = useState("Find promptable segmentation papers with code and dataset links.");
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState<PaperResult[]>([]);
@@ -464,14 +585,15 @@ export function PaperSearchDashboard() {
   const [streamMessage, setStreamMessage] = useState("Ready to search.");
   const [streamLeads, setStreamLeads] = useState<ResearchLead[]>([]);
   const [voiceState, setVoiceState] = useState<"idle" | "listening" | "unsupported">("idle");
-  const [memorySnapshot, setMemorySnapshot] = useState<MemorySnapshot>({ recentSearches: [], starredPapers: [], notes: [] });
+  const [memorySnapshot, setMemorySnapshot] = useState<MemorySnapshot>({ recentSearches: [], starredPapers: [], notes: [], conversations: [] });
   const [memoryMatches, setMemoryMatches] = useState<MemorySearchMatch[]>([]);
   const [noteTitle, setNoteTitle] = useState("Research note");
   const [noteContent, setNoteContent] = useState("Capture a claim, hypothesis, or link you want to remember.");
   const [noteTags, setNoteTags] = useState("paper, method, follow-up");
   const [memoryBusy, setMemoryBusy] = useState(false);
   const [researchSettings, setResearchSettings] = useState(defaultResearchSettings);
-  const [machineProfile, setMachineProfile] = useState<MachineProfile | null>(null);
+  const [machineProfile] = useState<MachineProfile | null>(() => detectMachineProfile());
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
 
   const activeSettings = researchSettings;
   const currentResults = useMemo(() => results, [results]);
@@ -481,6 +603,15 @@ export function PaperSearchDashboard() {
   const summaryText = response?.summary ?? streamSummary ?? "Run a query to get a ranked shortlist with code and dataset enrichment.";
   const recommendedLocalBrain = chooseLocalBrain(machineProfile);
   const localBrainChoices = orderLocalBrainOptions(recommendedLocalBrain);
+  const activeConversation = useMemo(() => {
+    const conversationId = response?.conversationId ?? activeConversationId;
+
+    if (!conversationId) {
+      return memorySnapshot.conversations[0] ?? null;
+    }
+
+    return memorySnapshot.conversations.find((thread) => thread.id === conversationId) ?? null;
+  }, [activeConversationId, memorySnapshot.conversations, response?.conversationId]);
 
   const stats = {
     searches: memorySnapshot.recentSearches.length,
@@ -522,8 +653,6 @@ export function PaperSearchDashboard() {
 
     void loadStoredSettings();
 
-    setMachineProfile(detectMachineProfile());
-
     return () => {
       cancelled = true;
     };
@@ -561,6 +690,7 @@ export function PaperSearchDashboard() {
       recentSearches: payload.recentSearches ?? [],
       starredPapers: payload.starredPapers ?? [],
       notes: payload.notes ?? [],
+      conversations: payload.conversations ?? [],
     });
     setMemoryMatches(payload.matches ?? []);
   }
@@ -584,7 +714,12 @@ export function PaperSearchDashboard() {
       const res = await fetch('/api/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: text, provider: activeSettings.provider, settings: settingsToSend }),
+        body: JSON.stringify({
+          query: text,
+          provider: activeSettings.provider,
+          conversationId: activeConversationId ?? undefined,
+          settings: settingsToSend,
+        }),
       })
 
       if (!res.ok) {
@@ -637,6 +772,9 @@ export function PaperSearchDashboard() {
             liveTrace = event.trace;
             setTraceEntries(liveTrace);
           }
+          if (event.conversationId) {
+            setActiveConversationId(event.conversationId);
+          }
           setResults(event.results ?? []);
           setMemoryMatches(event.memoryMatches ?? []);
           setStreamLeads(liveLeads);
@@ -644,6 +782,7 @@ export function PaperSearchDashboard() {
             query: event.query ?? text,
             provider: event.provider ?? activeSettings.provider,
             rewrittenQuery: event.rewrittenQuery ?? text,
+            conversationId: event.conversationId ?? activeConversationId ?? undefined,
             intent: event.intent ?? {
               summary: "",
               focusTerms: [],
@@ -667,6 +806,7 @@ export function PaperSearchDashboard() {
           liveTrace = event.response.trace ?? liveTrace;
           setTraceEntries(liveTrace);
           setStreamLeads(liveLeads);
+          setActiveConversationId(event.response.conversationId ?? activeConversationId);
           setResponse(event.response);
           setResults(event.response.results);
           setMemoryMatches(event.response.memoryMatches);
@@ -886,9 +1026,27 @@ export function PaperSearchDashboard() {
             <section className={`relative overflow-hidden rounded-4xl border border-white/5 bg-[#1c1c1c] ${compactSearchMode ? "p-4" : "p-6"}`}>
               <div className="pointer-events-none absolute -right-10 -top-10 h-28 w-28 rounded-full bg-cyan-500/10 blur-3xl" />
               <div className="pointer-events-none absolute -bottom-10 left-1/3 h-24 w-24 rounded-full bg-indigo-500/10 blur-3xl" />
-              <div className="mb-4 flex items-center gap-2 text-[10px] font-bold uppercase tracking-[0.2em] text-slate-500">
-                <FileSearch className="h-3.5 w-3.5" />
-                Query
+              <div className="mb-4 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-[0.2em] text-slate-500">
+                  <FileSearch className="h-3.5 w-3.5" />
+                  Query
+                </div>
+                <div className="inline-flex rounded-full border border-white/8 bg-black/20 p-1 text-[10px] uppercase tracking-[0.22em] text-slate-400">
+                  <button
+                    type="button"
+                    onClick={() => setSearchMode("search")}
+                    className={`rounded-full px-3 py-1 transition ${searchMode === "search" ? "bg-white/10 text-white" : "hover:text-white"}`}
+                  >
+                    Search
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSearchMode("chat")}
+                    className={`rounded-full px-3 py-1 transition ${searchMode === "chat" ? "bg-cyan-500/20 text-cyan-100" : "hover:text-white"}`}
+                  >
+                    Chat
+                  </button>
+                </div>
               </div>
               <div className={`flex gap-4 ${compactSearchMode ? "items-start" : "items-stretch"}`}>
                 <div className="flex flex-1 rounded-2xl border border-white/10 bg-[#121212] p-4">
@@ -913,6 +1071,15 @@ export function PaperSearchDashboard() {
                   >
                     <BookSearch className="h-4 w-4" /> {loading ? "Searching..." : "Search"}
                   </button>
+                  {searchMode === "chat" ? (
+                    <button
+                      type="button"
+                      onClick={() => setActiveConversationId(null)}
+                      className="flex items-center gap-2 rounded-xl border border-white/5 bg-[#1c1c1c] px-6 py-3 hover:bg-[#2d2d2d]"
+                    >
+                      <Sparkles className="h-4 w-4" /> New thread
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     onClick={() => startVoiceInput()}
@@ -942,7 +1109,7 @@ export function PaperSearchDashboard() {
                   <span>•</span>
                   <span>{activeSettings.useOnlineSources ? "Online sources on" : "Local sources only"}</span>
                   <span>•</span>
-                  <span>Trace and leads are below</span>
+                  <span>{searchMode === "chat" ? "Conversation mode" : "Trace and leads are below"}</span>
                 </div>
               )}
 
@@ -966,7 +1133,7 @@ export function PaperSearchDashboard() {
                 <div className="mb-6 flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <BrainCircuit className="h-4 w-4 text-cyan-300" />
-                    <h3 className="font-medium text-slate-200">Agent brief</h3>
+                    <h3 className="font-medium text-slate-200">{searchMode === "chat" ? "Conversation" : "Agent brief"}</h3>
                   </div>
                   <span className="inline-flex items-center gap-2 text-[10px] uppercase text-slate-500">
                     <ArrowRight className="h-3.5 w-3.5" />
@@ -977,6 +1144,16 @@ export function PaperSearchDashboard() {
                 <div className="mb-4 rounded-2xl border border-white/5 bg-[#121212] p-5 text-sm leading-relaxed text-slate-400">
                   {summaryText}
                 </div>
+
+                {searchMode === "chat" ? (
+                  <div className="mb-4 rounded-2xl border border-white/6 bg-white/5 p-4">
+                    <div className="mb-3 flex items-center justify-between gap-3 text-[10px] uppercase tracking-[0.28em] text-slate-500">
+                      <span>Conversation history</span>
+                      <span>{activeConversation?.messages.length ?? 0} messages</span>
+                    </div>
+                    <ConversationPanel thread={activeConversation} />
+                  </div>
+                ) : null}
 
                 <div className="mb-6 rounded-2xl border border-white/6 bg-white/5 px-4 py-3 text-sm text-slate-300">
                   {streamMessage}
@@ -1041,7 +1218,17 @@ export function PaperSearchDashboard() {
                     <LayoutGrid className="h-4 w-4 text-cyan-300" />
                     <h3 className="font-medium text-slate-200">Ranked results</h3>
                   </div>
-                  <span className="text-[10px] uppercase text-slate-500">{response?.fallbackUsed ? "local fallback" : "hybrid retrieval"}</span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => exportBibTeX(currentResults)}
+                      disabled={currentResults.length === 0}
+                      className="rounded-full border border-white/6 bg-white/5 px-3 py-1 text-[10px] uppercase tracking-[0.24em] text-slate-300 disabled:opacity-50"
+                    >
+                      Export BibTeX
+                    </button>
+                    <span className="text-[10px] uppercase text-slate-500">{response?.fallbackUsed ? "local fallback" : "hybrid retrieval"}</span>
+                  </div>
                 </div>
 
                 <div className="flex-1 overflow-auto">
@@ -1208,6 +1395,36 @@ export function PaperSearchDashboard() {
                     </button>
                   </div>
                   <div className="space-y-3">
+                    <div className="rounded-2xl border border-white/5 bg-[#121212] p-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <p className="text-xs uppercase tracking-[0.3em] text-slate-500">Conversations</p>
+                        <span className="text-[10px] uppercase tracking-[0.24em] text-slate-500">{memorySnapshot.conversations.length}</span>
+                      </div>
+                      <div className="mt-3 space-y-2">
+                        {memorySnapshot.conversations.length > 0 ? memorySnapshot.conversations.slice(0, 4).map((thread) => (
+                          <button
+                            key={thread.id}
+                            type="button"
+                            onClick={() => {
+                              setActiveConversationId(thread.id);
+                              setSearchMode("chat");
+                              setScreen("search");
+                            }}
+                            className="w-full rounded-xl border border-white/5 bg-white/5 px-3 py-3 text-left text-xs text-slate-300 hover:bg-white/8"
+                          >
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="truncate font-medium text-white">{thread.title}</span>
+                              <span className="text-[10px] uppercase tracking-[0.24em] text-slate-500">{thread.messages.length} msgs</span>
+                            </div>
+                            <p className="mt-1 truncate text-slate-400">{thread.messages[thread.messages.length - 1]?.content ?? "No messages yet."}</p>
+                          </button>
+                        )) : (
+                          <div className="rounded-xl border border-dashed border-white/5 bg-[#1c1c1c] p-4 text-center text-slate-500 text-xs">
+                            No conversations yet.
+                          </div>
+                        )}
+                      </div>
+                    </div>
                     {memorySnapshot.recentSearches.map((search, idx) => (
                       <div key={idx} className="bg-[#1c1c1c] border border-white/5 rounded-2xl p-4 flex items-center justify-between">
                         <div className="min-w-0">

@@ -3,6 +3,8 @@ import { mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import Database from 'better-sqlite3'
 import type {
+  ConversationMessage,
+  ConversationThread,
   MemoryKind,
   MemoryRecord,
   MemorySnapshot,
@@ -34,12 +36,12 @@ function runDbAsync<T> (fn: () => T): Promise<T> {
           reject(err)
         }
       })
-    } catch (err) {
+    } catch {
       // setImmediate may not be available in some runtimes — fallback to sync
       try {
         resolve(fn())
-      } catch (err2) {
-        reject(err2)
+      } catch (fallbackError) {
+        reject(fallbackError)
       }
     }
   })
@@ -49,27 +51,11 @@ function getDb (): Database.Database {
   if (_db) return _db
 
   mkdirSync(dirname(VECTOR_DB_PATH), { recursive: true })
-  // Attempt to use a background worker for DB operations. If worker
-  // initialization fails, fall back to an in-process better-sqlite3 DB.
-  try {
-    // lazy require to avoid worker APIs in browser builds
-    const { fork } = require('node:child_process')
-    const workerPath = require('node:path').join(
-      process.cwd(),
-      'scripts',
-      'vector-worker.js'
-    )
-    const child = fork(workerPath, [], { silent: true })
-    _db = child as unknown as Database.Database
-    // keep the worker process attached for IPC; callers will use IPC API below
-    return _db
-  } catch (err) {
-    _db = new Database(VECTOR_DB_PATH)
-    _db.pragma('journal_mode = WAL') // safer concurrent reads
-    _db.pragma('synchronous = NORMAL') // good balance of speed vs durability
-    ensureSchema(_db)
-    return _db
-  }
+  _db = new Database(VECTOR_DB_PATH)
+  _db.pragma('journal_mode = WAL')
+  _db.pragma('synchronous = NORMAL')
+  ensureSchema(_db)
+  return _db
 }
 
 function ensureSchema (db: Database.Database): void {
@@ -96,6 +82,18 @@ function ensureSchema (db: Database.Database): void {
       ON records(paperId);
     CREATE INDEX IF NOT EXISTS idx_records_created_at
       ON records(createdAt DESC);
+
+    CREATE TABLE IF NOT EXISTS conversations (
+      id          TEXT PRIMARY KEY,
+      title       TEXT NOT NULL,
+      createdAt   TEXT NOT NULL,
+      updatedAt   TEXT NOT NULL,
+      messages    TEXT NOT NULL,
+      metadata    TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_conversations_updated_at
+      ON conversations(updatedAt DESC);
   `)
 }
 
@@ -178,6 +176,15 @@ interface MemoryRow {
   resultCount: number | null
 }
 
+interface ConversationRow {
+  id: string
+  title: string
+  createdAt: string
+  updatedAt: string
+  messages: string
+  metadata: string
+}
+
 function toMemoryRecord (row: MemoryRow): MemoryRecord {
   return {
     id: row.id,
@@ -210,6 +217,16 @@ function buildRecord (
   }
 }
 
+function toConversationThread (row: ConversationRow): ConversationThread {
+  return {
+    id: row.id,
+    title: row.title,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    messages: JSON.parse(row.messages) as ConversationMessage[]
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Prepared-statement helpers
 // ---------------------------------------------------------------------------
@@ -224,19 +241,16 @@ const INSERT_SQL = `
   )
 `
 
+const UPSERT_CONVERSATION_SQL = `
+  INSERT OR REPLACE INTO conversations (
+    id, title, createdAt, updatedAt, messages, metadata
+  ) VALUES (
+    @id, @title, @createdAt, @updatedAt, @messages, @metadata
+  )
+`
+
 function insertRecord (db: Database.Database, record: MemoryRecord): void {
   const metadata = record.metadata ?? {}
-  // If the DB is actually a child process fork, communicate via IPC
-  try {
-    // @ts-ignore - _db may be a ChildProcess
-    if ((_db as any)?.send) {
-      const child = _db as unknown as import('child_process').ChildProcess
-      child.send({ id: record.id, cmd: 'insert', args: [record] })
-      return
-    }
-  } catch (err) {
-    // ignore and fallback to sync write
-  }
 
   db.prepare(INSERT_SQL).run({
     id: record.id,
@@ -256,29 +270,57 @@ function insertRecord (db: Database.Database, record: MemoryRecord): void {
 }
 
 function selectAllRecords (db: Database.Database): MemoryRecord[] {
-  try {
-    // @ts-ignore
-    if ((_db as any)?.send) {
-      // communicate with worker synchronously is not possible; fall back to sync DB
-      // If we reached here, worker didn't support query; use sync DB temporarily
-      // Create a temporary in-process DB for reads
-      const fallback = new Database(VECTOR_DB_PATH)
-      ensureSchema(fallback)
-      return (
-        fallback
-          .prepare('SELECT * FROM records ORDER BY createdAt DESC')
-          .all() as MemoryRow[]
-      ).map(toMemoryRecord)
-    }
-  } catch (err) {
-    // ignore and fallback to sync
-  }
-
   return (
     db
       .prepare('SELECT * FROM records ORDER BY createdAt DESC')
       .all() as MemoryRow[]
   ).map(toMemoryRecord)
+}
+
+function upsertConversationThread (
+  db: Database.Database,
+  thread: ConversationThread,
+  metadata: Record<string, unknown> = {}
+): ConversationThread {
+  const now = new Date().toISOString()
+  const normalizedThread: ConversationThread = {
+    ...thread,
+    updatedAt: now,
+    messages: thread.messages.map(message => ({
+      ...message,
+      conversationId: thread.id
+    }))
+  }
+
+  db.prepare(UPSERT_CONVERSATION_SQL).run({
+    id: normalizedThread.id,
+    title: normalizedThread.title,
+    createdAt: normalizedThread.createdAt,
+    updatedAt: normalizedThread.updatedAt,
+    messages: JSON.stringify(normalizedThread.messages),
+    metadata: JSON.stringify(metadata)
+  })
+
+  return normalizedThread
+}
+
+function selectAllConversations (db: Database.Database): ConversationThread[] {
+  return (
+    db
+      .prepare('SELECT * FROM conversations ORDER BY updatedAt DESC')
+      .all() as ConversationRow[]
+  ).map(toConversationThread)
+}
+
+function selectConversationById (
+  db: Database.Database,
+  conversationId: string
+): ConversationThread | null {
+  const row = db
+    .prepare('SELECT * FROM conversations WHERE id = ? LIMIT 1')
+    .get(conversationId) as ConversationRow | undefined
+
+  return row ? toConversationThread(row) : null
 }
 
 // ---------------------------------------------------------------------------
@@ -356,13 +398,130 @@ export async function addNoteMemory (
   return record
 }
 
+export async function saveConversationThread (input: {
+  conversationId?: string
+  title: string
+  messages: ConversationMessage[]
+  metadata?: Record<string, unknown>
+}): Promise<ConversationThread> {
+  const conversationId = input.conversationId ?? randomUUID()
+  const thread: ConversationThread = {
+    id: conversationId,
+    title: input.title.trim() || 'Research conversation',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    messages: input.messages.map(message => ({
+      ...message,
+      conversationId
+    }))
+  }
+
+  return runDbAsync(() =>
+    upsertConversationThread(getDb(), thread, input.metadata)
+  )
+}
+
+export async function recordConversationTurn (input: {
+  conversationId?: string
+  title: string
+  query: string
+  response: string
+  provider: SearchProvider
+  intent: string
+  resultIds: string[]
+  resultCount: number
+  papers?: PaperResult[]
+}): Promise<ConversationThread> {
+  const existing = input.conversationId
+    ? await loadConversationThread(input.conversationId)
+    : null
+  const conversationId = existing?.id ?? input.conversationId ?? randomUUID()
+  const createdAt = existing?.createdAt ?? new Date().toISOString()
+  const baseMessages = existing?.messages ?? []
+  const now = new Date().toISOString()
+  const title =
+    input.title.trim() ||
+    existing?.title ||
+    input.query.slice(0, 72) ||
+    'Research conversation'
+
+  const messages: ConversationMessage[] = [
+    ...baseMessages,
+    {
+      id: randomUUID(),
+      conversationId,
+      role: 'user',
+      content: input.query,
+      createdAt: now,
+      metadata: {
+        provider: input.provider,
+        intent: input.intent,
+        resultCount: input.resultCount,
+        resultIds: input.resultIds
+      }
+    },
+    {
+      id: randomUUID(),
+      conversationId,
+      role: 'assistant',
+      content: input.response,
+      createdAt: now,
+      metadata: {
+        provider: input.provider,
+        resultCount: input.resultCount,
+        resultIds: input.resultIds,
+        topPapers: (input.papers ?? []).slice(0, 5).map(paper => ({
+          id: paper.id,
+          title: paper.title,
+          citationCount: paper.citationCount,
+          source: paper.source
+        }))
+      }
+    }
+  ]
+
+  return runDbAsync(() =>
+    upsertConversationThread(
+      getDb(),
+      {
+        id: conversationId,
+        title,
+        createdAt,
+        updatedAt: now,
+        messages
+      },
+      {
+        query: input.query,
+        provider: input.provider,
+        resultCount: input.resultCount,
+        resultIds: input.resultIds,
+        intent: input.intent
+      }
+    )
+  )
+}
+
+export async function loadConversationThread (
+  conversationId: string
+): Promise<ConversationThread | null> {
+  return runDbAsync(() => selectConversationById(getDb(), conversationId))
+}
+
+export async function listConversationThreads (
+  limit = 12
+): Promise<ConversationThread[]> {
+  return runDbAsync(() => selectAllConversations(getDb()).slice(0, limit))
+}
+
 export async function listMemorySnapshot (): Promise<MemorySnapshot> {
   const records = await runDbAsync(() => selectAllRecords(getDb()))
+  const conversations = await listConversationThreads(12)
 
   return {
     recentSearches: records.filter(r => r.kind === 'search').slice(0, 12),
     starredPapers: records.filter(r => r.kind === 'favorite').slice(0, 12),
-    notes: records.filter(r => r.kind === 'note').slice(0, 12)
+    notes: records.filter(r => r.kind === 'note').slice(0, 12),
+    conversations
   }
 }
 

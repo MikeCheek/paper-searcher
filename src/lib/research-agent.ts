@@ -8,10 +8,17 @@ import {
 } from '@/lib/paper-search'
 import {
   auditRepositoryDependencies,
+  enrichPaperCitationCounts,
   searchInternetResearch
 } from '@/lib/research-tools'
-import { recordSearchMemory, searchMemory } from '@/lib/vector-memory'
+import {
+  loadConversationThread,
+  recordConversationTurn,
+  recordSearchMemory,
+  searchMemory
+} from '@/lib/vector-memory'
 import type {
+  ConversationThread,
   ResearchLead,
   ResearchSettings,
   ResearchStreamEvent,
@@ -54,6 +61,17 @@ function summarizeTraceDetails (details: string[], fallback: string): string {
   return details.length > 0 ? details.join(' ') : fallback
 }
 
+function formatConversationContext (thread: ConversationThread | null): string {
+  if (!thread || thread.messages.length === 0) {
+    return ''
+  }
+
+  return thread.messages
+    .slice(-6)
+    .map(message => `${message.role.toUpperCase()}: ${message.content}`)
+    .join('\n')
+}
+
 function formatProviderLabel (provider: SearchProvider): string {
   if (provider === 'openrouter') return 'OpenRouter'
   if (provider === 'ollama') return 'Ollama'
@@ -87,7 +105,8 @@ function createSummaryPrompt (
   intent: ReturnType<typeof inferSearchIntent>,
   results: Awaited<ReturnType<typeof searchPapers>>['results'],
   leads: ResearchLead[],
-  trace: ResearchTraceEntry[]
+  trace: ResearchTraceEntry[],
+  conversationContext: string
 ): string {
   const topResults = results.slice(0, 4).map((paper, index) => {
     const authorList = paper.authors.slice(0, 4).join(', ')
@@ -122,6 +141,8 @@ function createSummaryPrompt (
     `Needs code: ${intent.wantsCode ? 'yes' : 'no'}`,
     `Needs dataset: ${intent.wantsDataset ? 'yes' : 'no'}`,
     `Needs recent work: ${intent.wantsRecent ? 'yes' : 'no'}`,
+    conversationContext ? 'Conversation memory:' : '',
+    conversationContext || '',
     'Top paper results:',
     ...topResults,
     'Research leads from web and repositories:',
@@ -132,7 +153,10 @@ function createSummaryPrompt (
   ].join('\n')
 }
 
-function generateSearchVariants(query: string, intent: ReturnType<typeof inferSearchIntent>): string[] {
+function generateSearchVariants (
+  query: string,
+  intent: ReturnType<typeof inferSearchIntent>
+): string[] {
   const variants = new Set<string>()
   variants.add(query)
 
@@ -159,7 +183,7 @@ async function callBrainModel (
     return null
   }
 
-  async function fetchWithTimeout(
+  async function fetchWithTimeout (
     url: string,
     opts: RequestInit,
     timeout = 15000,
@@ -233,7 +257,13 @@ async function callBrainModel (
     // validate shape
     const OpenRouterSchema = z.object({
       choices: z
-        .array(z.object({ message: z.object({ content: z.string().optional() }).optional() }).optional())
+        .array(
+          z
+            .object({
+              message: z.object({ content: z.string().optional() }).optional()
+            })
+            .optional()
+        )
         .optional()
     })
 
@@ -281,7 +311,9 @@ async function callBrainModel (
 
   const payload = await response.json()
 
-  const OllamaSchema = z.object({ message: z.object({ content: z.string().optional() }).optional() })
+  const OllamaSchema = z.object({
+    message: z.object({ content: z.string().optional() }).optional()
+  })
   const parsed = OllamaSchema.safeParse(payload)
   if (!parsed.success) return null
   return parsed.data.message?.content?.trim() ?? null
@@ -316,11 +348,17 @@ function buildFallbackSummary (
 
 export async function* runResearchPipeline (
   query: string,
-  settingsInput: ResearchSettings
+  settingsInput: ResearchSettings,
+  conversationId?: string
 ): AsyncGenerator<ResearchStreamEvent> {
   const settings = normalizeSettings(settingsInput)
   const intent = inferSearchIntent(query)
   const trace: ResearchTraceEntry[] = []
+  const activeConversationId = conversationId ?? randomUUID()
+  const conversationThread = conversationId
+    ? await loadConversationThread(conversationId)
+    : null
+  const conversationContext = formatConversationContext(conversationThread)
 
   const plannerStep = createTraceEntry({
     kind: 'plan',
@@ -365,11 +403,14 @@ export async function* runResearchPipeline (
 
   // Iterative search: try several query variants until we have good candidates
   const variants = generateSearchVariants(query, intent)
-  let aggregatedResults: Awaited<ReturnType<typeof searchPapers>>['results'] = []
+  let aggregatedResults: Awaited<ReturnType<typeof searchPapers>>['results'] =
+    []
   let attempt = 0
   for (const v of variants) {
     attempt += 1
-    const payload = await searchPapers(v, { useOnlineSources: settings.useOnlineSources })
+    const payload = await searchPapers(v, {
+      useOnlineSources: settings.useOnlineSources
+    })
     const got = payload.results
     aggregatedResults = uniqueByKey([...aggregatedResults, ...got])
 
@@ -379,7 +420,9 @@ export async function* runResearchPipeline (
       title: `Search OpenAlex (attempt ${attempt})`,
       summary: `Tried variant: "${v}" and found ${got.length} candidates (aggregate ${aggregatedResults.length}).`,
       status: 'completed',
-      details: got.slice(0, 6).map(p => `${p.title} (${p.year}) - ${p.relevance}% relevance.`)
+      details: got
+        .slice(0, 6)
+        .map(p => `${p.title} (${p.year}) - ${p.relevance}% relevance.`)
     })
 
     trace.push(attemptStep)
@@ -391,7 +434,8 @@ export async function* runResearchPipeline (
     if (aggregatedResults.length >= 3 && strong) break
   }
 
-  const openAlex = aggregatedResults.slice(0, 6)
+  const citedResults = await enrichPaperCitationCounts(aggregatedResults)
+  const openAlex = citedResults.slice(0, 6)
 
   const internetLeads = await searchInternetResearch(query, intent)
   const internetStep = createTraceEntry({
@@ -504,7 +548,8 @@ export async function* runResearchPipeline (
     intent,
     auditedopenAlex,
     leads,
-    trace
+    trace,
+    conversationContext
   )
   const providerSummary = await callBrainModel(
     settings.provider,
@@ -555,6 +600,7 @@ export async function* runResearchPipeline (
     provider: settings.provider,
     rewrittenQuery: query,
     intent,
+    conversationId: activeConversationId,
     summary,
     results: auditedopenAlex,
     leads,
@@ -571,6 +617,18 @@ export async function* runResearchPipeline (
     resultIds: auditedopenAlex.map(result => result.id),
     resultCount: auditedopenAlex.length,
     intent: intent.summary
+  })
+
+  await recordConversationTurn({
+    conversationId: activeConversationId,
+    title: conversationThread?.title ?? query.slice(0, 72),
+    query,
+    response: summary,
+    provider: settings.provider,
+    intent: intent.summary,
+    resultIds: auditedopenAlex.map(result => result.id),
+    resultCount: auditedopenAlex.length,
+    papers: auditedopenAlex
   })
 
   const memorySaveStep = createTraceEntry({
@@ -599,6 +657,7 @@ export async function* runResearchPipeline (
     provider: settings.provider,
     intent,
     rewrittenQuery: query,
+    conversationId: activeConversationId,
     results: auditedopenAlex,
     leads,
     trace,
