@@ -19,15 +19,53 @@ const VECTOR_SIZE = 64
 
 let _db: Database.Database | null = null
 
+// Helper to run blocking DB work off the immediate tick so the event loop can
+// service other tasks. This does not make the work truly parallel, but it
+// prevents very short-lived sync calls from starving microtasks. For heavy
+// workloads consider moving DB access to a worker process or async driver.
+function runDbAsync<T> (fn: () => T): Promise<T> {
+  return new Promise((resolve, reject) => {
+    try {
+      setImmediate(() => {
+        try {
+          const res = fn()
+          resolve(res)
+        } catch (err) {
+          reject(err)
+        }
+      })
+    } catch (err) {
+      // setImmediate may not be available in some runtimes — fallback to sync
+      try {
+        resolve(fn())
+      } catch (err2) {
+        reject(err2)
+      }
+    }
+  })
+}
+
 function getDb (): Database.Database {
   if (_db) return _db
 
   mkdirSync(dirname(VECTOR_DB_PATH), { recursive: true })
-  _db = new Database(VECTOR_DB_PATH)
-  _db.pragma('journal_mode = WAL') // safer concurrent reads
-  _db.pragma('synchronous = NORMAL') // good balance of speed vs durability
-  ensureSchema(_db)
-  return _db
+  // Attempt to use a background worker for DB operations. If worker
+  // initialization fails, fall back to an in-process better-sqlite3 DB.
+  try {
+    // lazy require to avoid worker APIs in browser builds
+    const { fork } = require('node:child_process')
+    const workerPath = require('node:path').join(process.cwd(), 'scripts', 'vector-worker.js')
+    const child = fork(workerPath, [], { silent: true })
+    _db = (child as unknown) as Database.Database
+    // keep the worker process attached for IPC; callers will use IPC API below
+    return _db
+  } catch (err) {
+    _db = new Database(VECTOR_DB_PATH)
+    _db.pragma('journal_mode = WAL') // safer concurrent reads
+    _db.pragma('synchronous = NORMAL') // good balance of speed vs durability
+    ensureSchema(_db)
+    return _db
+  }
 }
 
 function ensureSchema (db: Database.Database): void {
@@ -184,6 +222,18 @@ const INSERT_SQL = `
 
 function insertRecord (db: Database.Database, record: MemoryRecord): void {
   const metadata = record.metadata ?? {}
+  // If the DB is actually a child process fork, communicate via IPC
+  try {
+    // @ts-ignore - _db may be a ChildProcess
+    if ((_db as any)?.send) {
+      const child = _db as unknown as import('child_process').ChildProcess
+      child.send({ id: record.id, cmd: 'insert', args: [record] })
+      return
+    }
+  } catch (err) {
+    // ignore and fallback to sync write
+  }
+
   db.prepare(INSERT_SQL).run({
     id: record.id,
     kind: record.kind,
@@ -202,6 +252,20 @@ function insertRecord (db: Database.Database, record: MemoryRecord): void {
 }
 
 function selectAllRecords (db: Database.Database): MemoryRecord[] {
+  try {
+    // @ts-ignore
+    if ((_db as any)?.send) {
+      // communicate with worker synchronously is not possible; fall back to sync DB
+      // If we reached here, worker didn't support query; use sync DB temporarily
+      // Create a temporary in-process DB for reads
+      const fallback = new Database(VECTOR_DB_PATH)
+      ensureSchema(fallback)
+      return (fallback.prepare('SELECT * FROM records ORDER BY createdAt DESC').all() as MemoryRow[]).map(toMemoryRecord)
+    }
+  } catch (err) {
+    // ignore and fallback to sync
+  }
+
   return (
     db
       .prepare('SELECT * FROM records ORDER BY createdAt DESC')
@@ -235,39 +299,41 @@ export async function recordSearchMemory (input: {
     }
   )
 
-  insertRecord(getDb(), record)
+  await runDbAsync(() => insertRecord(getDb(), record))
   return record
 }
 
 export async function toggleFavoritePaper (
   paper: PaperResult
 ): Promise<{ starred: boolean; record?: MemoryRecord }> {
-  const db = getDb()
+  return runDbAsync(() => {
+    const db = getDb()
 
-  const existing = db
-    .prepare('SELECT * FROM records WHERE kind = ? AND paperId = ? LIMIT 1')
-    .get('favorite', paper.id) as MemoryRow | undefined
+    const existing = db
+      .prepare('SELECT * FROM records WHERE kind = ? AND paperId = ? LIMIT 1')
+      .get('favorite', paper.id) as MemoryRow | undefined
 
-  if (existing) {
-    db.prepare('DELETE FROM records WHERE id = ?').run(existing.id)
-    return { starred: false }
-  }
-
-  const record = buildRecord(
-    'favorite',
-    paper.title,
-    `${paper.title} (${paper.year}) by ${paper.authors.slice(0, 4).join(', ')}`,
-    ['favorite', paper.source, ...paper.tags.slice(0, 4)],
-    {
-      paperId: paper.id,
-      paperTitle: paper.title,
-      paper,
-      notes: paper.reasons.slice(0, 4)
+    if (existing) {
+      db.prepare('DELETE FROM records WHERE id = ?').run(existing.id)
+      return { starred: false }
     }
-  )
 
-  insertRecord(db, record)
-  return { starred: true, record }
+    const record = buildRecord(
+      'favorite',
+      paper.title,
+      `${paper.title} (${paper.year}) by ${paper.authors.slice(0, 4).join(', ')}`,
+      ['favorite', paper.source, ...paper.tags.slice(0, 4)],
+      {
+        paperId: paper.id,
+        paperTitle: paper.title,
+        paper,
+        notes: paper.reasons.slice(0, 4)
+      }
+    )
+
+    insertRecord(db, record)
+    return { starred: true, record }
+  })
 }
 
 export async function addNoteMemory (
@@ -276,12 +342,12 @@ export async function addNoteMemory (
   tags: string[] = []
 ): Promise<MemoryRecord> {
   const record = buildRecord('note', title, content, ['note', ...tags])
-  insertRecord(getDb(), record)
+  await runDbAsync(() => insertRecord(getDb(), record))
   return record
 }
 
 export async function listMemorySnapshot (): Promise<MemorySnapshot> {
-  const records = selectAllRecords(getDb())
+  const records = await runDbAsync(() => selectAllRecords(getDb()))
 
   return {
     recentSearches: records.filter(r => r.kind === 'search').slice(0, 12),
@@ -296,7 +362,9 @@ export async function searchMemory (
 ): Promise<Array<MemoryRecord & { score: number }>> {
   const queryEmbedding = embedText(query)
 
-  return selectAllRecords(getDb())
+  const records = await runDbAsync(() => selectAllRecords(getDb()))
+
+  return records
     .map(record => ({
       ...record,
       score: cosineSimilarity(queryEmbedding, record.embedding)

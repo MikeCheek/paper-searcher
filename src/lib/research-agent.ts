@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
 import {
   buildAssistantSummary,
   inferSearchIntent,
-  searchPapers
+  searchPapers,
+  uniqueByKey
 } from '@/lib/paper-search'
 import {
   auditRepositoryDependencies,
@@ -30,7 +32,6 @@ function normalizeSettings (settings: ResearchSettings): ResearchSettings {
   return {
     provider: settings.provider,
     useOnlineSources: settings.useOnlineSources,
-    openrouterApiKey: settings.openrouterApiKey.trim(),
     openrouterModel:
       settings.openrouterModel.trim() ||
       'meta-llama/llama-3.1-8b-instruct:free',
@@ -131,6 +132,24 @@ function createSummaryPrompt (
   ].join('\n')
 }
 
+function generateSearchVariants(query: string, intent: ReturnType<typeof inferSearchIntent>): string[] {
+  const variants = new Set<string>()
+  variants.add(query)
+
+  const focus = intent.focusTerms.join(' ')
+  if (focus) variants.add(focus)
+
+  if (intent.wantsCode) variants.add(`${query} code repository github`)
+  if (intent.wantsDataset) variants.add(`${query} dataset`)
+  if (intent.wantsRecent) variants.add(`${query} recent`) // bias towards recent work
+
+  // fallback broadened form: drop stop words and keep main terms
+  const broad = intent.focusTerms.slice(0, 6).join(' ')
+  if (broad) variants.add(broad)
+
+  return Array.from(variants)
+}
+
 async function callBrainModel (
   provider: SearchProvider,
   settings: ResearchSettings,
@@ -140,15 +159,39 @@ async function callBrainModel (
     return null
   }
 
+  async function fetchWithTimeout(
+    url: string,
+    opts: RequestInit,
+    timeout = 15000,
+    retries = 1
+  ): Promise<Response> {
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      const controller = new AbortController()
+      const id = setTimeout(() => controller.abort(), timeout)
+
+      try {
+        const res = await fetch(url, { ...opts, signal: controller.signal })
+        clearTimeout(id)
+        return res
+      } catch (err) {
+        clearTimeout(id)
+        if (attempt === retries) throw err
+        // small backoff
+        await new Promise(r => setTimeout(r, 250 * (attempt + 1)))
+      }
+    }
+    // unreachable
+    throw new Error('fetchWithTimeout failed')
+  }
+
   if (provider === 'openrouter') {
-    const apiKey =
-      settings.openrouterApiKey || process.env.OPENROUTER_API_KEY || ''
+    const apiKey = process.env.OPENROUTER_API_KEY || ''
 
     if (!apiKey) {
       return null
     }
 
-    const response = await fetch(
+    const response = await fetchWithTimeout(
       'https://openrouter.ai/api/v1/chat/completions',
       {
         method: 'POST',
@@ -157,7 +200,7 @@ async function callBrainModel (
           'Content-Type': 'application/json',
           'HTTP-Referer':
             process.env.OPENROUTER_SITE_URL ?? 'http://localhost:3000',
-          'X-Title': process.env.OPENROUTER_APP_NAME ?? 'Paper Searcher'
+          'X-Title': process.env.OPENROUTER_APP_NAME ?? 'AI Research Assistant'
         },
         body: JSON.stringify({
           model:
@@ -176,17 +219,28 @@ async function callBrainModel (
             }
           ]
         })
-      }
+      },
+      15_000,
+      1
     )
 
     if (!response.ok) {
       return null
     }
 
-    const payload = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string } }>
-    }
-    return payload.choices?.[0]?.message?.content?.trim() ?? null
+    const payload = await response.json()
+
+    // validate shape
+    const OpenRouterSchema = z.object({
+      choices: z
+        .array(z.object({ message: z.object({ content: z.string().optional() }).optional() }).optional())
+        .optional()
+    })
+
+    const parsed = OpenRouterSchema.safeParse(payload)
+    if (!parsed.success) return null
+
+    return parsed.data.choices?.[0]?.message?.content?.trim() ?? null
   }
 
   const baseUrl = (
@@ -194,34 +248,43 @@ async function callBrainModel (
     process.env.OLLAMA_BASE_URL ||
     'http://127.0.0.1:11434'
   ).replace(/\/$/, '')
-  const response = await fetch(`${baseUrl}/api/chat`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json'
+  const response = await fetchWithTimeout(
+    `${baseUrl}/api/chat`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        model: settings.ollamaModel || process.env.OLLAMA_MODEL || 'llama3.1',
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are a precise research agent for papers, repositories, and package audits. Return a concise answer in 4 to 7 sentences.'
+          },
+          {
+            role: 'user',
+            content: prompt
+          }
+        ],
+        stream: false
+      })
     },
-    body: JSON.stringify({
-      model: settings.ollamaModel || process.env.OLLAMA_MODEL || 'llama3.1',
-      messages: [
-        {
-          role: 'system',
-          content:
-            'You are a precise research agent for papers, repositories, and package audits. Return a concise answer in 4 to 7 sentences.'
-        },
-        {
-          role: 'user',
-          content: prompt
-        }
-      ],
-      stream: false
-    })
-  })
+    15_000,
+    1
+  )
 
   if (!response.ok) {
     return null
   }
 
-  const payload = (await response.json()) as { message?: { content?: string } }
-  return payload.message?.content?.trim() ?? null
+  const payload = await response.json()
+
+  const OllamaSchema = z.object({ message: z.object({ content: z.string().optional() }).optional() })
+  const parsed = OllamaSchema.safeParse(payload)
+  if (!parsed.success) return null
+  return parsed.data.message?.content?.trim() ?? null
 }
 
 function buildFallbackSummary (
@@ -300,26 +363,35 @@ export async function* runResearchPipeline (
   yield { type: 'trace-step', trace: memoryStep }
   yield { type: 'status', stage: 'memory', message: memoryStep.summary }
 
-  const openAlexPayload = await searchPapers(query, {
-    useOnlineSources: settings.useOnlineSources
-  })
-  const openAlex = openAlexPayload.results
-  const openAlexStep = createTraceEntry({
-    kind: 'tool',
-    toolName: 'openalex_knowledge',
-    title: 'Search openalex knowledge',
-    summary: `OpenAlex search ranked ${openAlex.length} paper candidates from OpenAlex.`,
-    status: 'completed',
-    details: openAlex
-      .slice(0, 4)
-      .map(
-        paper =>
-          `${paper.title} (${paper.year}) - ${paper.relevance}% relevance.`
-      )
-  })
-  trace.push(openAlexStep)
-  yield { type: 'trace-step', trace: openAlexStep }
-  yield { type: 'status', stage: 'retriever', message: openAlexStep.summary }
+  // Iterative search: try several query variants until we have good candidates
+  const variants = generateSearchVariants(query, intent)
+  let aggregatedResults: Awaited<ReturnType<typeof searchPapers>>['results'] = []
+  let attempt = 0
+  for (const v of variants) {
+    attempt += 1
+    const payload = await searchPapers(v, { useOnlineSources: settings.useOnlineSources })
+    const got = payload.results
+    aggregatedResults = uniqueByKey([...aggregatedResults, ...got])
+
+    const attemptStep = createTraceEntry({
+      kind: 'tool',
+      toolName: 'openalex_knowledge',
+      title: `Search OpenAlex (attempt ${attempt})`,
+      summary: `Tried variant: "${v}" and found ${got.length} candidates (aggregate ${aggregatedResults.length}).`,
+      status: 'completed',
+      details: got.slice(0, 6).map(p => `${p.title} (${p.year}) - ${p.relevance}% relevance.`)
+    })
+
+    trace.push(attemptStep)
+    yield { type: 'trace-step', trace: attemptStep }
+    yield { type: 'status', stage: 'retriever', message: attemptStep.summary }
+
+    // If we have at least 3 candidates and at least one strong match, stop
+    const strong = aggregatedResults.some(p => p.relevance >= 60)
+    if (aggregatedResults.length >= 3 && strong) break
+  }
+
+  const openAlex = aggregatedResults.slice(0, 6)
 
   const internetLeads = await searchInternetResearch(query, intent)
   const internetStep = createTraceEntry({

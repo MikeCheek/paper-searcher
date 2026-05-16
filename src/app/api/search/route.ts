@@ -21,7 +21,6 @@ export async function POST (request: Request) {
   const settings: ResearchSettings = {
     provider: payload?.settings?.provider ?? payload?.provider ?? 'local',
     useOnlineSources: payload?.settings?.useOnlineSources ?? true,
-    openrouterApiKey: payload?.settings?.openrouterApiKey ?? '',
     openrouterModel:
       payload?.settings?.openrouterModel ??
       'meta-llama/llama-3.1-8b-instruct:free',

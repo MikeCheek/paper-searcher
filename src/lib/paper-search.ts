@@ -351,7 +351,7 @@ export async function searchOpenAlex (
       {
         headers: {
           Accept: 'application/json',
-          'User-Agent': 'paper-searcher/0.1'
+          'User-Agent': 'ai-research-assistant/0.1'
         },
         signal: abortController.signal
       }
@@ -487,7 +487,7 @@ export async function enrichCodeAudit (
     {
       headers: {
         Accept: 'application/vnd.github+json',
-        'User-Agent': 'paper-searcher/0.1'
+        'User-Agent': 'ai-research-assistant/0.1'
       }
     }
   )
@@ -514,7 +514,7 @@ export async function enrichCodeAudit (
     {
       headers: {
         Accept: 'application/vnd.github+json',
-        'User-Agent': 'paper-searcher/0.1'
+        'User-Agent': 'ai-research-assistant/0.1'
       }
     }
   )
@@ -565,7 +565,7 @@ export async function enrichCodeAudit (
   }
 }
 
-function uniqueByKey (papers: PaperResult[]): PaperResult[] {
+export function uniqueByKey (papers: PaperResult[]): PaperResult[] {
   const seen = new Set<string>()
 
   return papers.filter(paper => {
@@ -676,7 +676,7 @@ export async function generateProviderSummary (
           'Content-Type': 'application/json',
           'HTTP-Referer':
             process.env.OPENROUTER_SITE_URL ?? 'http://localhost:3000',
-          'X-Title': process.env.OPENROUTER_APP_NAME ?? 'Paper Searcher'
+          'X-Title': process.env.OPENROUTER_APP_NAME ?? 'AI Research Assistant'
         },
         body: JSON.stringify({
           model:

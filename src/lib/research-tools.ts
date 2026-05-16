@@ -205,7 +205,7 @@ export async function searchInternetResearch (
     {
       headers: {
         Accept: 'application/vnd.github+json',
-        'User-Agent': 'paper-searcher/0.1'
+        'User-Agent': 'ai-research-assistant/0.1'
       }
     }
   )

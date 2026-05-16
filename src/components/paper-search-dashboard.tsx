@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { ArrowRight, BookSearch, BrainCircuit, Cpu, DatabaseSearch, FileSearch, Globe, LayoutGrid, Settings2, Sparkles } from 'lucide-react';
 import type {
   AppScreen,
   MemoryRecord,
@@ -17,15 +18,15 @@ import type {
 
 const providerOptions: Array<{ value: SearchProvider; label: string; description: string }> = [
   { value: "local", label: "Local-only", description: "Runs fully offline with the built-in corpus and vector memory." },
-  { value: "openrouter", label: "OpenRouter", description: "Optional hosted summaries when you paste a key and choose a free model." },
+  { value: "openrouter", label: "OpenRouter", description: "Optional hosted summaries when OPENROUTER_API_KEY is set in the environment." },
   { value: "ollama", label: "Ollama", description: "Local model server for private, offline research assistance." },
 ];
 
-const navigation: Array<{ value: AppScreen; label: string; hint: string }> = [
-  { value: "search", label: "Search", hint: "Find papers and audit code" },
-  { value: "library", label: "Library", hint: "Recent searches and stars" },
-  { value: "memory", label: "Memory", hint: "Vector matches from past work" },
-  { value: "settings", label: "Settings", hint: "Providers and deployment" },
+const navigation: Array<{ value: AppScreen; label: string; hint: string; icon: typeof BookSearch }> = [
+  { value: "search", label: "Search", hint: "Find papers and audit code", icon: BookSearch },
+  { value: "library", label: "Library", hint: "Recent searches and stars", icon: LayoutGrid },
+  { value: "memory", label: "Memory", hint: "Vector matches from past work", icon: DatabaseSearch },
+  { value: "settings", label: "Settings", hint: "Providers and deployment", icon: Settings2 },
 ];
 
 const starterPrompts = [
@@ -37,7 +38,6 @@ const starterPrompts = [
 const defaultResearchSettings: ResearchSettings = {
   provider: "local",
   useOnlineSources: true,
-  openrouterApiKey: "",
   openrouterModel: "meta-llama/llama-3.1-8b-instruct:free",
   ollamaBaseUrl: "http://127.0.0.1:11434",
   ollamaModel: "llama3.1",
@@ -165,12 +165,6 @@ function parseTags(text: string): string[] {
     .map((tag) => tag.trim())
     .filter(Boolean)
     .slice(0, 6);
-}
-
-function maskKey(key?: string): string {
-  if (!key) return "not set";
-  if (key.length <= 8) return "••••••";
-  return `${key.slice(0, 4)}…${key.slice(-4)}`;
 }
 
 function formatAgeLabel(ageDays?: number): string | null {
@@ -507,7 +501,7 @@ export function PaperSearchDashboard() {
 
     async function loadStoredSettings() {
       try {
-        const stored = window.localStorage.getItem("paper-searcher-settings");
+        const stored = window.localStorage.getItem("ai-research-assistant-settings");
         if (stored) {
           const parsed = JSON.parse(stored) as Partial<ResearchSettings>;
           setResearchSettings((current) => ({
@@ -537,7 +531,8 @@ export function PaperSearchDashboard() {
 
   useEffect(() => {
     try {
-      window.localStorage.setItem("paper-searcher-settings", JSON.stringify(activeSettings));
+      const toStore = { ...activeSettings };
+      window.localStorage.setItem("ai-research-assistant-settings", JSON.stringify(toStore));
     } catch {
       // ignore storage issues
     }
@@ -584,11 +579,13 @@ export function PaperSearchDashboard() {
     setStreamLeads([]);
 
     try {
-      const res = await fetch("/api/search", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: text, provider: activeSettings.provider, settings: activeSettings }),
-      });
+      const settingsToSend = { ...activeSettings }
+
+      const res = await fetch('/api/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: text, provider: activeSettings.provider, settings: settingsToSend }),
+      })
 
       if (!res.ok) {
         setResults([]);
@@ -804,8 +801,13 @@ export function PaperSearchDashboard() {
       <aside className="flex w-72 flex-col gap-4">
         <div className="flex flex-1 flex-col rounded-3xl border border-white/5 bg-[#1c1c1c] p-4">
           <div className="mb-8 flex items-center gap-3 px-2">
-            <div className="h-5 w-5 rounded-sm border-2 border-slate-400" />
-            <h1 className="text-lg font-medium text-slate-200">Paper Searcher</h1>
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-100">
+              <BrainCircuit className="h-4 w-4" />
+            </div>
+            <div>
+              <h1 className="text-lg font-medium text-slate-200">AI Research Assistant</h1>
+              <p className="text-[10px] uppercase tracking-[0.28em] text-slate-500">Research cockpit</p>
+            </div>
           </div>
 
           <nav className="space-y-1">
@@ -831,7 +833,7 @@ export function PaperSearchDashboard() {
                     }`}
                 >
                   <div className="flex items-center gap-3">
-                    <span className="text-sm opacity-50">▢</span>
+                    <item.icon className="h-4 w-4 opacity-70" />
                     <span className="text-[15px]">{item.label}</span>
                   </div>
                   <span className="rounded-full bg-blue-500/20 px-2 py-0.5 text-xs text-blue-400">{badgeValue}</span>
@@ -863,22 +865,31 @@ export function PaperSearchDashboard() {
 
       <main className="flex flex-1 flex-col gap-4">
         <header className="flex items-center justify-between px-2 py-1">
-          <h2 className="text-xl font-medium text-slate-200">{screenTitles[screen]}</h2>
+          <div className="flex items-center gap-3">
+            <Sparkles className="h-4 w-4 text-cyan-300" />
+            <h2 className="text-xl font-medium text-slate-200">{screenTitles[screen]}</h2>
+          </div>
           <div className="flex items-center gap-4">
             <div className="flex items-center gap-2 rounded-full border border-white/5 bg-[#1c1c1c] px-3 py-1.5 text-xs">
-              <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-500" />
+              <Globe className="h-3.5 w-3.5 text-emerald-400" />
               <span className="text-slate-400">local · offline</span>
             </div>
-            <button type="button" className="rounded-lg border border-white/5 bg-[#1c1c1c] p-2 text-slate-400">
-              ⛶
+            <button type="button" className="inline-flex items-center gap-2 rounded-lg border border-white/5 bg-[#1c1c1c] px-3 py-2 text-slate-400">
+              <Settings2 className="h-4 w-4" />
+              View
             </button>
           </div>
         </header>
 
         {screen === "search" ? (
           <>
-            <section className={`rounded-4xl border border-white/5 bg-[#1c1c1c] ${compactSearchMode ? "p-4" : "p-6"}`}>
-              <div className="mb-4 text-[10px] font-bold uppercase tracking-[0.2em] text-slate-500">Query</div>
+            <section className={`relative overflow-hidden rounded-4xl border border-white/5 bg-[#1c1c1c] ${compactSearchMode ? "p-4" : "p-6"}`}>
+              <div className="pointer-events-none absolute -right-10 -top-10 h-28 w-28 rounded-full bg-cyan-500/10 blur-3xl" />
+              <div className="pointer-events-none absolute -bottom-10 left-1/3 h-24 w-24 rounded-full bg-indigo-500/10 blur-3xl" />
+              <div className="mb-4 flex items-center gap-2 text-[10px] font-bold uppercase tracking-[0.2em] text-slate-500">
+                <FileSearch className="h-3.5 w-3.5" />
+                Query
+              </div>
               <div className={`flex gap-4 ${compactSearchMode ? "items-start" : "items-stretch"}`}>
                 <div className="flex flex-1 rounded-2xl border border-white/10 bg-[#121212] p-4">
                   <textarea
@@ -900,14 +911,14 @@ export function PaperSearchDashboard() {
                     disabled={loading}
                     className="flex items-center gap-2 rounded-xl border border-white/10 bg-[#2d2d2d] px-6 py-3 text-white hover:bg-[#3d3d3d]"
                   >
-                    <span>▢</span> {loading ? "Searching..." : "Search"}
+                    <BookSearch className="h-4 w-4" /> {loading ? "Searching..." : "Search"}
                   </button>
                   <button
                     type="button"
                     onClick={() => startVoiceInput()}
                     className="flex items-center gap-2 rounded-xl border border-white/5 bg-[#1c1c1c] px-6 py-3 hover:bg-[#2d2d2d]"
                   >
-                    <span>▢</span> {voiceState === "listening" ? "Listening..." : voiceState === "unsupported" ? "Voice unavailable" : "Voice"}
+                    <Cpu className="h-4 w-4" /> {voiceState === "listening" ? "Listening..." : voiceState === "unsupported" ? "Voice unavailable" : "Voice"}
                   </button>
                 </div>
               </div>
@@ -942,7 +953,7 @@ export function PaperSearchDashboard() {
                     <div><span className="text-slate-400">Provider:</span> <span className="font-medium text-white">{activeSettings.provider}</span></div>
                     <div><span className="text-slate-400">Online sources:</span> <span className="font-medium text-white">{activeSettings.useOnlineSources ? "enabled" : "disabled"}</span></div>
                     <div><span className="text-slate-400">OpenRouter model:</span> <span className="font-medium text-white">{activeSettings.openrouterModel}</span></div>
-                    <div><span className="text-slate-400">OpenRouter key:</span> <span className="font-medium text-white">{maskKey(activeSettings.openrouterApiKey)}</span></div>
+                    <div><span className="text-slate-400">OpenRouter key:</span> <span className="font-medium text-white">Environment only</span></div>
                     <div><span className="text-slate-400">Ollama URL:</span> <span className="font-medium text-white">{activeSettings.ollamaBaseUrl}</span></div>
                     <div><span className="text-slate-400">Ollama model:</span> <span className="font-medium text-white">{activeSettings.ollamaModel}</span></div>
                   </div>
@@ -953,8 +964,14 @@ export function PaperSearchDashboard() {
             <div className="grid min-h-0 flex-1 grid-cols-[1fr_1.5fr] gap-4">
               <section className="flex flex-col overflow-y-auto rounded-4xl border border-white/5 bg-[#1c1c1c] p-6">
                 <div className="mb-6 flex items-center justify-between">
-                  <h3 className="font-medium text-slate-200">Agent brief</h3>
-                  <span className="text-[10px] uppercase text-slate-500">{response?.provider ?? activeSettings.provider}</span>
+                  <div className="flex items-center gap-2">
+                    <BrainCircuit className="h-4 w-4 text-cyan-300" />
+                    <h3 className="font-medium text-slate-200">Agent brief</h3>
+                  </div>
+                  <span className="inline-flex items-center gap-2 text-[10px] uppercase text-slate-500">
+                    <ArrowRight className="h-3.5 w-3.5" />
+                    {response?.provider ?? activeSettings.provider}
+                  </span>
                 </div>
 
                 <div className="mb-4 rounded-2xl border border-white/5 bg-[#121212] p-5 text-sm leading-relaxed text-slate-400">
@@ -967,7 +984,10 @@ export function PaperSearchDashboard() {
 
                 <div className="space-y-4">
                   <div>
-                    <div className="mb-2 text-[10px] font-bold uppercase tracking-widest text-slate-500">Focus Terms</div>
+                    <div className="mb-2 flex items-center gap-2 text-[10px] font-bold uppercase tracking-widest text-slate-500">
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Focus Terms
+                    </div>
                     <div className="flex flex-wrap gap-2">
                       {response?.intent.focusTerms?.length ? response.intent.focusTerms.map((term) => (
                         <span key={term} className="rounded-full border border-white/5 bg-white/5 px-3 py-1 text-xs text-slate-300">{term}</span>
@@ -977,7 +997,10 @@ export function PaperSearchDashboard() {
 
                   <div>
                     <div className="mb-3 flex items-center justify-between gap-3">
-                      <div className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Agent Trace</div>
+                      <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-widest text-slate-500">
+                        <BrainCircuit className="h-3.5 w-3.5" />
+                        Agent Trace
+                      </div>
                       <span className="text-[10px] uppercase tracking-[0.28em] text-slate-500">{displayedTrace.length} steps</span>
                     </div>
                     <div className="space-y-3">
@@ -993,7 +1016,10 @@ export function PaperSearchDashboard() {
 
                   <div>
                     <div className="mb-3 flex items-center justify-between gap-3">
-                      <div className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Research leads</div>
+                      <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-widest text-slate-500">
+                        <DatabaseSearch className="h-3.5 w-3.5" />
+                        Research leads
+                      </div>
                       <span className="text-[10px] uppercase tracking-[0.28em] text-slate-500">{displayedLeads.length} items</span>
                     </div>
                     <div className="space-y-3">
@@ -1011,14 +1037,17 @@ export function PaperSearchDashboard() {
 
               <section className="flex flex-col rounded-4xl border border-white/5 bg-[#1c1c1c] p-6 min-w-0">
                 <div className="mb-6 flex items-center justify-between">
-                  <h3 className="font-medium text-slate-200">Ranked results</h3>
+                  <div className="flex items-center gap-2">
+                    <LayoutGrid className="h-4 w-4 text-cyan-300" />
+                    <h3 className="font-medium text-slate-200">Ranked results</h3>
+                  </div>
                   <span className="text-[10px] uppercase text-slate-500">{response?.fallbackUsed ? "local fallback" : "hybrid retrieval"}</span>
                 </div>
 
                 <div className="flex-1 overflow-auto">
                   {currentResults.length === 0 ? (
                     <div className="flex h-full flex-col items-center justify-center p-8 text-center">
-                      <div className="mb-4 text-4xl opacity-20 text-white">▢</div>
+                      <FileSearch className="mb-4 h-10 w-10 opacity-20 text-white" />
                       <p className="max-w-75 text-sm text-slate-500">No results yet. Run a query above.</p>
                     </div>
                   ) : (
@@ -1114,7 +1143,7 @@ export function PaperSearchDashboard() {
           screen === "memory" ? (
             <div className="flex-1 flex flex-col gap-6 overflow-y-auto pr-2">
               {/* Note Creation Section */}
-              <section className="bg-[#1c1c1c] border border-white/5 rounded-[32px] p-6">
+              <section className="bg-[#1c1c1c] border border-white/5 rounded-4xl p-6">
                 <div className="text-[10px] uppercase tracking-[0.2em] text-slate-500 font-bold mb-4">Capture Note</div>
                 <div className="grid gap-4">
                   <input
@@ -1126,7 +1155,7 @@ export function PaperSearchDashboard() {
                   <textarea
                     value={noteContent}
                     onChange={(e) => setNoteContent(e.target.value)}
-                    className="bg-[#121212] border border-white/10 rounded-2xl p-4 text-slate-300 min-h-[100px] outline-none"
+                    className="bg-[#121212] border border-white/10 rounded-2xl p-4 text-slate-300 min-h-25 outline-none"
                     placeholder="Research findings, hypotheses, or key links..."
                   />
                   <div className="flex gap-4 items-center">
@@ -1339,12 +1368,9 @@ export function PaperSearchDashboard() {
                     <div className="grid gap-3 sm:grid-cols-2">
                       <label className="space-y-2 text-sm text-slate-300">
                         <span>OpenRouter API key</span>
-                        <input
-                          value={activeSettings.openrouterApiKey}
-                          onChange={(event) => setResearchSettings((current) => ({ ...current, openrouterApiKey: event.target.value }))}
-                          placeholder="Paste key here for hosted summaries"
-                          className="w-full rounded-[18px] border border-white/10 bg-white/5 px-4 py-3 text-white outline-none placeholder:text-slate-500"
-                        />
+                        <div className="rounded-[18px] border border-white/10 bg-white/5 px-4 py-3 text-sm text-slate-300">
+                          Hosted summaries read `OPENROUTER_API_KEY` from your environment.
+                        </div>
                       </label>
                       <label className="space-y-2 text-sm text-slate-300">
                         <span>OpenRouter model</span>

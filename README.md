@@ -1,6 +1,6 @@
-Paper Searcher
+AI Research Assistant
 
-Paper Searcher is a Next.js + TypeScript + Tailwind CSS research cockpit that helps you find, inspect, and remember research papers. It combines local retrieval, optional online sources, repository auditing, and a lightweight vector memory to support iterative literature review.
+AI Research Assistant is a Next.js + TypeScript + Tailwind CSS research cockpit that helps you find, inspect, and remember research papers. It combines local retrieval, optional online sources, repository auditing, and a lightweight vector memory to support iterative literature review.
 
 ## What it does
 
@@ -28,6 +28,24 @@ npm run dev
 ```
 
 Open [http://localhost:3000](http://localhost:3000) to use the app.
+
+## Agent documentation
+
+See a detailed explainer: [AI Agent — How it works](docs/AI_AGENT.md)
+
+## Quickstart
+
+1. Install dependencies and start the dev server:
+
+```bash
+npm install
+npm run dev
+```
+
+2. (Optional) Set an OpenRouter API key for hosted summaries in your environment or use the built-in UI to generate an ephemeral token during a session. To persist a key server-side for your deployment, set `KEY_ADMIN_SECRET` and call the admin `/api/keys` endpoint.
+
+3. Open the app at [http://localhost:3000](http://localhost:3000) and run a search from the dashboard.
+
 
 ## How the system works
 
@@ -81,7 +99,7 @@ For hosted summaries, set:
 OPENROUTER_API_KEY=...
 OPENROUTER_MODEL=meta-llama/llama-3.1-8b-instruct:free
 OPENROUTER_SITE_URL=http://localhost:3000
-OPENROUTER_APP_NAME=Paper Searcher
+OPENROUTER_APP_NAME=AI Research Assistant
 ```
 
 For local summaries through Ollama, set:

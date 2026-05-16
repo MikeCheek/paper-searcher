@@ -27,7 +27,6 @@ export type ResearchStage =
 export interface ResearchSettings {
   provider: SearchProvider
   useOnlineSources: boolean
-  openrouterApiKey: string
   openrouterModel: string
   ollamaBaseUrl: string
   ollamaModel: string
