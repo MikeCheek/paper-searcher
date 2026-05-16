@@ -1,36 +1,100 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+Paper Searcher
 
-## Getting Started
+Paper Searcher is a Next.js + TypeScript + Tailwind CSS research cockpit that helps you find, inspect, and remember research papers. It combines local retrieval, optional online sources, repository auditing, and a lightweight vector memory to support iterative literature review.
 
-First, run the development server:
+## What it does
+
+- Prompt or speak a research need and get ranked paper candidates.
+  -- Pulls from OpenAlex.
+- Audits GitHub repositories for code freshness and npm package age when a repo is available.
+  -- Persists searches, starred papers, and notes in a local file-backed vector memory store (SQLite by default).
+- Supports OpenRouter or Ollama summaries when configured, with a local fallback when they are not.
+
+## Structure
+
+- [src/app/page.tsx](src/app/page.tsx): home page entry point.
+- [src/components/paper-search-dashboard.tsx](src/components/paper-search-dashboard.tsx): the full dashboard UI with sidebar navigation and the step-by-step search flow.
+- [src/app/api/search/route.ts](src/app/api/search/route.ts): search API that combines local ranking, OpenAlex, and memory persistence.
+- [src/app/api/memory/route.ts](src/app/api/memory/route.ts): memory API for loading snapshots, saving notes, and starring papers.
+- [src/lib/paper-search.ts](src/lib/paper-search.ts): retrieval, ranking, code audit, and provider-summary logic.
+  -- [src/lib/vector-memory.ts](src/lib/vector-memory.ts): local vector store implementation backed by `data/vector-memory.sqlite`.
+- [src/lib/paper-types.ts](src/lib/paper-types.ts): shared types for papers, memory, and API responses.
+
+## Local setup
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000) to use the app.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## How the system works
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+The diagram below describes the main runtime components and request flow.
 
-## Learn More
+```
+User in browser
+	|
+	v
+Next.js dashboard
+	|
+	+--> /api/search ------------------------------+
+	|                                              |
+	|                                              v
+	|                                   research pipeline
+	|                                              |
+	|                +-----------------------------+----------------------------+
+	|                |                             |                            |
+	|                v                             v                            v
+	|          local corpus                 OpenAlex (optional)          repo audit + code checks
+	|                                                                               |
+	|                                                                               v
+	|                                                                        GitHub / npm
+	|
+	+--> /api/memory ------------------------------+
+								     |
+								     v
+							  SQLite vector memory
+								     |
+								     v
+							recent searches / stars / notes
+	|
+	+--> provider brain (optional)
+		   |
+		   +--> OpenRouter
+		   +--> Ollama
+		   +--> local fallback
 
-To learn more about Next.js, take a look at the following resources:
+Results stream back to the dashboard as traces, leads, and ranked papers.
+```
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Configuration surfaced in the UI
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+The search screen shows the active provider (`local`, `openrouter`, or `ollama`), whether online sources are enabled, the selected OpenRouter model (if set), and a masked version of the API key when present. To configure providers, set environment variables in a `.env` file or through your deployment environment.
 
-## Deploy on Vercel
+## Optional provider settings
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+For hosted summaries, set:
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```bash
+OPENROUTER_API_KEY=...
+OPENROUTER_MODEL=meta-llama/llama-3.1-8b-instruct:free
+OPENROUTER_SITE_URL=http://localhost:3000
+OPENROUTER_APP_NAME=Paper Searcher
+```
+
+For local summaries through Ollama, set:
+
+```bash
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_MODEL=llama3.1
+```
+
+The Settings screen also includes a local-brain picker with predefined download pages and a machine-aware recommendation. It suggests a smaller or larger Ollama model based on detected CPU and memory, while still letting you choose a different model or paste a custom one.
+
+## Notes
+
+- The vector memory is file-backed for simplicity. For production multi-user durability, swap it to a hosted database or persistent volume.
+- `npm run lint` and `npm run build` should both pass before deployment.
+

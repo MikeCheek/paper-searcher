@@ -1,0 +1,542 @@
+import { randomUUID } from 'node:crypto'
+import {
+  buildAssistantSummary,
+  inferSearchIntent,
+  searchPapers
+} from '@/lib/paper-search'
+import {
+  auditRepositoryDependencies,
+  searchInternetResearch
+} from '@/lib/research-tools'
+import { recordSearchMemory, searchMemory } from '@/lib/vector-memory'
+import type {
+  ResearchLead,
+  ResearchSettings,
+  ResearchStreamEvent,
+  ResearchTraceEntry,
+  SearchProvider,
+  SearchResponse
+} from '@/lib/paper-types'
+
+function splitIntoChunks (text: string): string[] {
+  return text
+    .split(/(?<=[.!?])\s+/)
+    .flatMap(sentence => sentence.match(/.{1,90}(?:\s+|$)/g) ?? [sentence])
+    .map(chunk => chunk.trim())
+    .filter(Boolean)
+}
+
+function normalizeSettings (settings: ResearchSettings): ResearchSettings {
+  return {
+    provider: settings.provider,
+    useOnlineSources: settings.useOnlineSources,
+    openrouterApiKey: settings.openrouterApiKey.trim(),
+    openrouterModel:
+      settings.openrouterModel.trim() ||
+      'meta-llama/llama-3.1-8b-instruct:free',
+    ollamaBaseUrl: settings.ollamaBaseUrl.trim() || 'http://127.0.0.1:11434',
+    ollamaModel: settings.ollamaModel.trim() || 'llama3.1'
+  }
+}
+
+function createTraceEntry (
+  entry: Omit<ResearchTraceEntry, 'id' | 'timestamp'>
+): ResearchTraceEntry {
+  return {
+    id: randomUUID(),
+    timestamp: new Date().toISOString(),
+    ...entry
+  }
+}
+
+function summarizeTraceDetails (details: string[], fallback: string): string {
+  return details.length > 0 ? details.join(' ') : fallback
+}
+
+function formatProviderLabel (provider: SearchProvider): string {
+  if (provider === 'openrouter') return 'OpenRouter'
+  if (provider === 'ollama') return 'Ollama'
+  return 'local fallback'
+}
+
+function formatAgeLabel (ageDays?: number): string | null {
+  if (ageDays === undefined) {
+    return null
+  }
+
+  if (ageDays < 30) {
+    return 'less than a month ago'
+  }
+
+  if (ageDays < 60) {
+    return 'about 1 month ago'
+  }
+
+  if (ageDays < 365) {
+    const months = Math.max(2, Math.round(ageDays / 30))
+    return `about ${months} months ago`
+  }
+
+  const years = Math.max(1, Math.round(ageDays / 365))
+  return years === 1 ? 'about 1 year ago' : `about ${years} years ago`
+}
+
+function createSummaryPrompt (
+  query: string,
+  intent: ReturnType<typeof inferSearchIntent>,
+  results: Awaited<ReturnType<typeof searchPapers>>['results'],
+  leads: ResearchLead[],
+  trace: ResearchTraceEntry[]
+): string {
+  const topResults = results.slice(0, 4).map((paper, index) => {
+    const authorList = paper.authors.slice(0, 4).join(', ')
+    const suffix = paper.authors.length > 4 ? ', et al.' : ''
+    const audit = paper.codeAudit
+      ? ` repo ${paper.codeAudit.repoName}${
+          formatAgeLabel(paper.codeAudit.ageDays)
+            ? `, ${formatAgeLabel(paper.codeAudit.ageDays)}`
+            : ''
+        }`
+      : ''
+
+    return `${index + 1}. ${paper.title} (${
+      paper.year
+    }) by ${authorList}${suffix}. Code: ${
+      paper.codeUrl ? 'yes' : 'no'
+    }. Dataset: ${paper.datasetUrl ? 'yes' : 'no'}.${audit}`
+  })
+
+  const topLeads = leads
+    .slice(0, 6)
+    .map(
+      (lead, index) =>
+        `${index + 1}. [${lead.kind}] ${lead.title} - ${lead.summary}`
+    )
+  const traceSummaries = trace.map(step => `- ${step.title}: ${step.summary}`)
+
+  return [
+    `User query: ${query}`,
+    `Intent summary: ${intent.summary}`,
+    `Focus terms: ${intent.focusTerms.join(', ') || 'none'}`,
+    `Needs code: ${intent.wantsCode ? 'yes' : 'no'}`,
+    `Needs dataset: ${intent.wantsDataset ? 'yes' : 'no'}`,
+    `Needs recent work: ${intent.wantsRecent ? 'yes' : 'no'}`,
+    'Top paper results:',
+    ...topResults,
+    'Research leads from web and repositories:',
+    ...topLeads,
+    'Agent trace:',
+    ...traceSummaries,
+    'Write a concise research answer. Lead with the strongest paper match, then call out code, dataset, repository freshness, and stale dependency risks when available. Do not mention hidden chain-of-thought; summarize only the observable steps and findings.'
+  ].join('\n')
+}
+
+async function callBrainModel (
+  provider: SearchProvider,
+  settings: ResearchSettings,
+  prompt: string
+): Promise<string | null> {
+  if (provider === 'local') {
+    return null
+  }
+
+  if (provider === 'openrouter') {
+    const apiKey =
+      settings.openrouterApiKey || process.env.OPENROUTER_API_KEY || ''
+
+    if (!apiKey) {
+      return null
+    }
+
+    const response = await fetch(
+      'https://openrouter.ai/api/v1/chat/completions',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer':
+            process.env.OPENROUTER_SITE_URL ?? 'http://localhost:3000',
+          'X-Title': process.env.OPENROUTER_APP_NAME ?? 'Paper Searcher'
+        },
+        body: JSON.stringify({
+          model:
+            settings.openrouterModel ||
+            process.env.OPENROUTER_MODEL ||
+            'meta-llama/llama-3.1-8b-instruct:free',
+          messages: [
+            {
+              role: 'system',
+              content:
+                'You are a precise research agent for papers, repositories, and package audits. Return a concise answer in 4 to 7 sentences.'
+            },
+            {
+              role: 'user',
+              content: prompt
+            }
+          ]
+        })
+      }
+    )
+
+    if (!response.ok) {
+      return null
+    }
+
+    const payload = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string } }>
+    }
+    return payload.choices?.[0]?.message?.content?.trim() ?? null
+  }
+
+  const baseUrl = (
+    settings.ollamaBaseUrl ||
+    process.env.OLLAMA_BASE_URL ||
+    'http://127.0.0.1:11434'
+  ).replace(/\/$/, '')
+  const response = await fetch(`${baseUrl}/api/chat`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      model: settings.ollamaModel || process.env.OLLAMA_MODEL || 'llama3.1',
+      messages: [
+        {
+          role: 'system',
+          content:
+            'You are a precise research agent for papers, repositories, and package audits. Return a concise answer in 4 to 7 sentences.'
+        },
+        {
+          role: 'user',
+          content: prompt
+        }
+      ],
+      stream: false
+    })
+  })
+
+  if (!response.ok) {
+    return null
+  }
+
+  const payload = (await response.json()) as { message?: { content?: string } }
+  return payload.message?.content?.trim() ?? null
+}
+
+function buildFallbackSummary (
+  query: string,
+  intent: ReturnType<typeof inferSearchIntent>,
+  results: Awaited<ReturnType<typeof searchPapers>>['results'],
+  leads: ResearchLead[],
+  audits: Array<{
+    repoUrl: string
+    ageDays?: number
+    packageAudits: number
+    stalePackages: number
+  }>
+): string {
+  const base = buildAssistantSummary(query, intent, results)
+  const leadNote =
+    leads.length > 0
+      ? ` I also checked ${leads.length} external leads across papers, repositories, and packages.`
+      : ''
+  const auditNote =
+    audits.length > 0
+      ? ` Repository audits covered ${audits.length} codebases; ${
+          audits.filter(item => item.stalePackages > 0).length
+        } had stale dependencies.`
+      : ''
+
+  return `${base}${leadNote}${auditNote}`
+}
+
+export async function* runResearchPipeline (
+  query: string,
+  settingsInput: ResearchSettings
+): AsyncGenerator<ResearchStreamEvent> {
+  const settings = normalizeSettings(settingsInput)
+  const intent = inferSearchIntent(query)
+  const trace: ResearchTraceEntry[] = []
+
+  const plannerStep = createTraceEntry({
+    kind: 'plan',
+    title: 'Plan the research',
+    summary: `Using ${formatProviderLabel(
+      settings.provider
+    )} as the brain and prioritizing memory, local papers, web leads, and repository audits.`,
+    status: 'completed',
+    details: [
+      `Focus terms: ${
+        intent.focusTerms.length > 0 ? intent.focusTerms.join(', ') : 'none'
+      }.`,
+      `Code requested: ${intent.wantsCode ? 'yes' : 'no'}. Dataset requested: ${
+        intent.wantsDataset ? 'yes' : 'no'
+      }. Recent work requested: ${intent.wantsRecent ? 'yes' : 'no'}.`
+    ]
+  })
+  trace.push(plannerStep)
+  yield { type: 'trace-step', trace: plannerStep }
+  yield { type: 'status', stage: 'planner', message: plannerStep.summary }
+
+  const memoryMatches = await searchMemory(query, 4)
+  const memoryStep = createTraceEntry({
+    kind: 'tool',
+    toolName: 'memory_search',
+    title: 'Retrieve memory',
+    summary: `Memory search found ${memoryMatches.length} related notes and prior searches.`,
+    status: 'completed',
+    details:
+      memoryMatches.length > 0
+        ? memoryMatches
+            .slice(0, 4)
+            .map(
+              match =>
+                `${match.title} (${Math.round(match.score * 100)}% match)`
+            )
+        : ['No nearby memory matches surfaced.']
+  })
+  trace.push(memoryStep)
+  yield { type: 'trace-step', trace: memoryStep }
+  yield { type: 'status', stage: 'memory', message: memoryStep.summary }
+
+  const openAlexPayload = await searchPapers(query, {
+    useOnlineSources: settings.useOnlineSources
+  })
+  const openAlex = openAlexPayload.results
+  const openAlexStep = createTraceEntry({
+    kind: 'tool',
+    toolName: 'openalex_knowledge',
+    title: 'Search openalex knowledge',
+    summary: `OpenAlex search ranked ${openAlex.length} paper candidates from OpenAlex.`,
+    status: 'completed',
+    details: openAlex
+      .slice(0, 4)
+      .map(
+        paper =>
+          `${paper.title} (${paper.year}) - ${paper.relevance}% relevance.`
+      )
+  })
+  trace.push(openAlexStep)
+  yield { type: 'trace-step', trace: openAlexStep }
+  yield { type: 'status', stage: 'retriever', message: openAlexStep.summary }
+
+  const internetLeads = await searchInternetResearch(query, intent)
+  const internetStep = createTraceEntry({
+    kind: 'tool',
+    toolName: 'internet_search',
+    title: 'Search the web',
+    summary: `Internet search surfaced ${internetLeads.length} additional leads across papers, GitHub repositories, and npm packages.`,
+    status: 'completed',
+    details: internetLeads
+      .slice(0, 6)
+      .map(lead => `${lead.title} [${lead.kind}] - ${lead.summary}`)
+  })
+  trace.push(internetStep)
+  yield { type: 'trace-step', trace: internetStep }
+
+  const repositoryTargets = Array.from(
+    new Set([
+      ...openAlex
+        .map(paper => paper.codeUrl)
+        .filter((url): url is string => Boolean(url)),
+      ...internetLeads
+        .filter(lead => lead.kind === 'repository')
+        .map(lead => lead.url)
+    ])
+  ).slice(0, 6)
+
+  const auditSummaries: Array<{
+    repoUrl: string
+    ageDays?: number
+    packageAudits: number
+    stalePackages: number
+  }> = []
+  const auditedopenAlex = await Promise.all(
+    openAlex.map(async paper => {
+      if (!paper.codeUrl || !repositoryTargets.includes(paper.codeUrl)) {
+        return paper
+      }
+
+      const codeAudit = await auditRepositoryDependencies(paper.codeUrl)
+
+      if (codeAudit) {
+        auditSummaries.push({
+          repoUrl: paper.codeUrl,
+          ageDays: codeAudit.ageDays,
+          packageAudits: codeAudit.packageAudits.length,
+          stalePackages: codeAudit.packageAudits.filter(
+            pkg => pkg.status === 'stale'
+          ).length
+        })
+      }
+
+      return codeAudit ? { ...paper, codeAudit } : paper
+    })
+  )
+
+  const auditedRepositoryLeads = await Promise.all(
+    internetLeads
+      .filter(lead => lead.kind === 'repository')
+      .filter(lead => repositoryTargets.includes(lead.url))
+      .map(async lead => {
+        const codeAudit = await auditRepositoryDependencies(lead.url)
+
+        if (codeAudit) {
+          auditSummaries.push({
+            repoUrl: lead.url,
+            ageDays: codeAudit.ageDays,
+            packageAudits: codeAudit.packageAudits.length,
+            stalePackages: codeAudit.packageAudits.filter(
+              pkg => pkg.status === 'stale'
+            ).length
+          })
+        }
+
+        return { lead, codeAudit }
+      })
+  )
+
+  const auditedRepositoryLeadCount = auditedRepositoryLeads.filter(
+    ({ codeAudit }) => Boolean(codeAudit)
+  ).length
+
+  const repoAuditStep = createTraceEntry({
+    kind: 'tool',
+    toolName: 'repository_audit',
+    title: 'Audit repositories',
+    summary:
+      auditSummaries.length > 0
+        ? `Audited ${auditSummaries.length} repositories for code freshness and dependency age.`
+        : 'No repository URLs were available to audit.',
+    status: auditSummaries.length > 0 ? 'completed' : 'skipped',
+    details:
+      auditSummaries.length > 0
+        ? auditSummaries.map(
+            summary =>
+              `${summary.repoUrl} - ${summary.packageAudits} packages checked, ${summary.stalePackages} stale.`
+          )
+        : [
+            'No GitHub repository links were found among the current candidates.'
+          ]
+  })
+  trace.push(repoAuditStep)
+  yield { type: 'trace-step', trace: repoAuditStep }
+  if (auditSummaries.length > 0 || auditedRepositoryLeadCount > 0) {
+    yield { type: 'status', stage: 'verifier', message: repoAuditStep.summary }
+  }
+
+  const leads = internetLeads
+  const summaryPrompt = createSummaryPrompt(
+    query,
+    intent,
+    auditedopenAlex,
+    leads,
+    trace
+  )
+  const providerSummary = await callBrainModel(
+    settings.provider,
+    settings,
+    summaryPrompt
+  )
+  const summary =
+    providerSummary?.trim() ||
+    buildFallbackSummary(query, intent, auditedopenAlex, leads, auditSummaries)
+
+  const synthesisStep = createTraceEntry({
+    kind: 'synthesis',
+    title: 'Synthesize the answer',
+    summary: providerSummary
+      ? `Final answer generated with ${formatProviderLabel(settings.provider)}.`
+      : 'Used the local fallback summary because the selected brain was unavailable.',
+    status: 'completed',
+    details: summarizeTraceDetails(
+      [
+        `Model provider: ${formatProviderLabel(settings.provider)}.`,
+        `Paper results: ${auditedopenAlex.length}.`,
+        `External leads: ${leads.length}.`,
+        `Repository audits: ${auditSummaries.length}.`,
+        `Repository search hits audited: ${auditedRepositoryLeadCount}.`
+      ],
+      'Summary generated from tool outputs.'
+    )
+      .split('. ')
+      .filter(Boolean)
+  })
+  trace.push(synthesisStep)
+  yield { type: 'trace-step', trace: synthesisStep }
+  yield {
+    type: 'status',
+    stage: 'synthesizer',
+    message: synthesisStep.summary
+  }
+
+  for (const chunk of splitIntoChunks(summary)) {
+    yield {
+      type: 'summary-delta',
+      delta: `${chunk} `
+    }
+  }
+
+  const response: SearchResponse = {
+    query,
+    provider: settings.provider,
+    rewrittenQuery: query,
+    intent,
+    summary,
+    results: auditedopenAlex,
+    leads,
+    trace,
+    sources: ['OpenAlex', 'GitHub search', 'npm registry', 'Vector memory'],
+    fallbackUsed: !settings.useOnlineSources && leads.length === 0,
+    memoryMatches
+  }
+
+  await recordSearchMemory({
+    query,
+    provider: settings.provider,
+    summary,
+    resultIds: auditedopenAlex.map(result => result.id),
+    resultCount: auditedopenAlex.length,
+    intent: intent.summary
+  })
+
+  const memorySaveStep = createTraceEntry({
+    kind: 'tool',
+    toolName: 'memory_save',
+    title: 'Persist the search',
+    summary:
+      'Saved the search summary and result references into vector memory.',
+    status: 'completed',
+    details: [
+      `Stored ${auditedopenAlex.length} result ids for later retrieval.`,
+      `Memory matches were kept at ${memoryMatches.length}.`
+    ]
+  })
+  trace.push(memorySaveStep)
+  yield { type: 'trace-step', trace: memorySaveStep }
+
+  yield {
+    type: 'summary-final',
+    message: summary
+  }
+
+  yield {
+    type: 'results',
+    query,
+    provider: settings.provider,
+    intent,
+    rewrittenQuery: query,
+    results: auditedopenAlex,
+    leads,
+    trace,
+    sources: response.sources,
+    fallbackUsed: response.fallbackUsed,
+    memoryMatches
+  }
+
+  yield {
+    type: 'final',
+    response
+  }
+}
